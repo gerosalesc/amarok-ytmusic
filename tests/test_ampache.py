@@ -329,6 +329,16 @@ def test_ampache_offline_cache_browsing_and_search_fallback(tmp_path: Path) -> N
         assert len(liked_songs) == 1
         assert liked_songs[0].findtext("title") == "Puente — Gustavo Cerati"
 
+        # 3b. Library Songs (102) and Quick Picks & Home (103) fall back to offline tracks when online fails or returns []
+        r_lib = client.get("/ampache/server/xml.server.php", params={"action": "album_songs", "filter": "102"})
+        lib_titles = {s.findtext("title") for s in ET.fromstring(r_lib.text).findall("song")}
+        assert lib_titles == {"Puente — Gustavo Cerati", "Engaña — Gustavo Cerati"}
+
+        app.state.catalog.get_tracks_for_folder = MagicMock(return_value=[])
+        r_home = client.get("/ampache/server/xml.server.php", params={"action": "album_songs", "filter": "103"})
+        home_titles = {s.findtext("title") for s in ET.fromstring(r_home.text).findall("song")}
+        assert home_titles == {"Puente — Gustavo Cerati", "Engaña — Gustavo Cerati"}
+
         # 4. Bulk artist_songs on a cached artist works cleanly offline
         r_art_songs = client.get("/ampache/server/xml.server.php", params={"action": "artist_songs", "filter": cerati_id})
         assert len(ET.fromstring(r_art_songs.text).findall("song")) == 2
@@ -344,3 +354,103 @@ def test_ampache_offline_cache_browsing_and_search_fallback(tmp_path: Path) -> N
         flat_songs = ET.fromstring(r_flat_search.text).findall("song")
         assert len(flat_songs) == 1
         assert "Puente" in (flat_songs[0].findtext("title") or "")
+
+
+def test_ampache_session_rotation_triggers_401_and_rehandshake(tmp_path: Path) -> None:
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+    app.state.auth.is_authenticated = MagicMock(return_value=True)
+    app.state.auth.authenticate_from_browser = MagicMock(
+        return_value={"authenticated": True, "accountName": "Tester", "browser": "chrome"}
+    )
+    app.state.catalog.get_root_folders = MagicMock(
+        return_value=[
+            {
+                "level": 1,
+                "itemName": "Playlist: Focus",
+                "callbackData": "playlist:PL_FOCUS",
+                "coverUrl": "",
+            }
+        ]
+    )
+    app.state.catalog.get_tracks_for_folder = MagicMock(
+        return_value=[
+            {
+                "level": 0,
+                "videoId": "vid_rot_1",
+                "itemName": "Track One",
+                "artist": "Artist One",
+                "album": "Focus",
+                "playableUrl": "http://127.0.0.1:18732/stream/vid_rot_1",
+                "duration": "3:00",
+            }
+        ]
+    )
+
+    with TestClient(app) as client:
+        # 1. Initial handshake returns dynamic UTC timestamp (not static 2026-11-19) and auth token
+        r_hs1 = client.get("/ampache/server/xml.server.php", params={"action": "handshake"})
+        hs1_root = ET.fromstring(r_hs1.text)
+        token1 = hs1_root.findtext("auth")
+        assert token1
+        update1 = hs1_root.findtext("update") or ""
+        assert update1 != "2026-11-19T00:00:00Z"
+        assert update1.endswith("Z")
+
+        # 2. Catalog queries with current token return normal XML
+        r_art1 = client.get("/ampache/server/xml.server.php", params={"action": "artists", "auth": token1})
+        art1_root = ET.fromstring(r_art1.text)
+        assert art1_root.find("error") is None
+        assert len(art1_root.findall("artist")) >= 3
+
+        r_songs1 = client.get(
+            "/ampache/server/xml.server.php",
+            params={"action": "album_songs", "filter": "101", "auth": token1},
+        )
+        assert ET.fromstring(r_songs1.text).find("error") is None
+
+        # 3. Cache clear rotates session token
+        r_clear = client.post("/api/cache/clear")
+        assert r_clear.status_code == 200
+        token2 = app.state.ampache.session_token
+        assert token2 != token1
+
+        # 4. Re-authenticating via /api/auth/browser-extract also rotates session token
+        r_auth = client.post("/api/auth/browser-extract", json={"browser": "chrome"})
+        assert r_auth.status_code == 200
+        assert r_auth.json()["ampacheSessionRotated"] is True
+        token3 = app.state.ampache.session_token
+        assert token3 not in (token1, token2)
+
+        # 5. Any catalog query using OLD token returns Ampache <error code="401"> inside <root>
+        for action, filt in (("artists", ""), ("artist_albums", "2"), ("album_songs", "101")):
+            r_stale = client.get(
+                "/ampache/server/xml.server.php",
+                params={"action": action, "filter": filt, "auth": token1},
+            )
+            assert r_stale.status_code == 200
+            stale_root = ET.fromstring(r_stale.text)
+            err_el = stale_root.find("error")
+            assert err_el is not None
+            assert err_el.attrib.get("code") == "401"
+
+        # 6. Amarok reauthenticate() sends ping & handshake with OLD token -> MUST NOT return <error>
+        r_ping = client.get("/ampache/server/xml.server.php", params={"action": "ping", "auth": token1})
+        ping_root = ET.fromstring(r_ping.text)
+        assert ping_root.find("error") is None
+        assert ping_root.findtext("compatible") == "350001"
+
+        r_hs2 = client.get("/ampache/server/xml.server.php", params={"action": "handshake", "auth": token1})
+        hs2_root = ET.fromstring(r_hs2.text)
+        assert hs2_root.find("error") is None
+        assert hs2_root.findtext("auth") == token3
+
+        # 7. Catalog queries with NEW token return normal XML again
+        r_art_new = client.get("/ampache/server/xml.server.php", params={"action": "artists", "auth": token3})
+        art_new_root = ET.fromstring(r_art_new.text)
+        assert art_new_root.find("error") is None
+        assert len(art_new_root.findall("artist")) >= 3
+
+    # 8. Rotated session_token persists in ampache_state.json across AmpacheBridge restart
+    reloaded = AmpacheBridge(app.state.catalog, app.state.auth, state_path=store.ampache_state_path)
+    assert reloaded.session_token == token3

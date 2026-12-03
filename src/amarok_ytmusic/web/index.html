@@ -296,6 +296,7 @@
           </div>
         </div>
         <div class="actions" style="margin: 0;">
+          <button class="primary" id="btnResync" onclick="resyncBrowser()" style="display:none;">↻ Re-sync Browser</button>
           <button class="secondary" id="btnVerify" onclick="refreshStatus(true)">Verify Session</button>
           <button class="secondary" id="btnLogout" onclick="logout()" style="display:none;">Sign Out</button>
         </div>
@@ -326,6 +327,7 @@
           <button class="secondary" id="btnNpDislike" onclick="rateCurrentTrack('DISLIKE')" title="Dislike on YouTube Music">👎</button>
           <button class="secondary" id="btnNpImport" onclick="importCurrentTrack()" title="Import/Refresh Metadata & Local Collection">⬇ Import</button>
           <button class="secondary" id="btnNpLyrics" onclick="showCurrentLyrics()" title="Fetch Lyrics">📜 Lyrics</button>
+          <button class="secondary" id="btnRestartAmarok" onclick="restartAmarok()" title="Restart Amarok to reload the YouTube Music library or recover from a stuck audio pipeline">↻ Restart Amarok</button>
         </div>
       </div>
       <pre id="lyricsBox" style="display:none;margin-top:12px;padding:14px;border-radius:10px;background:var(--bg);border:1px solid var(--border);max-height:260px;overflow:auto;white-space:pre-wrap;font-family:inherit;font-size:0.88rem;line-height:1.55;"></pre>
@@ -353,7 +355,7 @@
         <div class="row">
           <div>
             <label for="browserSelect">Browser</label>
-            <select id="browserSelect"></select>
+            <select id="browserSelect" onchange="browserManuallySelected = true"></select>
           </div>
           <div>
             <label for="keyringSelect">Linux Keyring (Chrome/Chromium)</label>
@@ -529,6 +531,51 @@
   </div>
 
   <script>
+    let lastBrowserSource = "";
+    let browserManuallySelected = false;
+    const BROWSER_LABELS = {
+      chrome: "Google Chrome",
+      chromium: "Chromium",
+      firefox: "Firefox",
+      brave: "Brave",
+      vivaldi: "Vivaldi",
+      edge: "Microsoft Edge",
+      opera: "Opera",
+    };
+
+    async function detectCurrentBrowser(serverHint = "") {
+      try {
+        if (navigator.brave && typeof navigator.brave.isBrave === "function") {
+          if (await navigator.brave.isBrave()) return "brave";
+        }
+      } catch (_) {}
+
+      const brands = Array.isArray(navigator.userAgentData?.brands)
+        ? navigator.userAgentData.brands.map(b => String(b.brand || "").toLowerCase())
+        : [];
+      for (const [marker, id] of [
+        ["brave", "brave"],
+        ["microsoft edge", "edge"],
+        ["vivaldi", "vivaldi"],
+        ["opera", "opera"],
+        ["google chrome", "chrome"],
+        ["chromium", "chromium"],
+      ]) {
+        if (brands.some(brand => brand.includes(marker))) return id;
+      }
+
+      const ua = (navigator.userAgent || "").toLowerCase();
+      if (ua.includes("firefox/") || ua.includes("fxios/")) return "firefox";
+      if (ua.includes("edg/") || ua.includes("edga/") || ua.includes("edgios/")) return "edge";
+      if (ua.includes("vivaldi/")) return "vivaldi";
+      if (ua.includes("opr/") || ua.includes("opera/")) return "opera";
+      if (ua.includes("brave")) return "brave";
+      if (ua.includes("chromium/")) return "chromium";
+      if (ua.includes("chrome/") || ua.includes("crios/")) return "chrome";
+
+      return serverHint || "";
+    }
+
     function showBanner(id, type, msg) {
       const el = document.getElementById(id);
       el.className = "banner show " + type;
@@ -567,10 +614,33 @@
         const accDetail = document.getElementById("accountDetail");
         const avatar = document.getElementById("accountAvatar");
         const btnLogout = document.getElementById("btnLogout");
+        const btnResync = document.getElementById("btnResync");
+        const resyncBrowsers = new Set(["chrome", "chromium", "firefox", "brave", "vivaldi", "edge", "opera"]);
+        lastBrowserSource = data.browserSource || "";
 
         if (data.authenticated) {
-          dot.className = "dot ok";
-          statusText.textContent = "Connected (" + data.authMode + ")";
+          const hasExpiredBanner = Boolean(
+            (verify && data.verifyError) || (!verify && data.sessionIssue && data.sessionIssue.active)
+          );
+          if (hasExpiredBanner) {
+            dot.className = "dot";
+            statusText.textContent = "Session Expired";
+            showBanner(
+              "globalBanner",
+              "err",
+              data.verifyError ||
+                (data.sessionIssue && data.sessionIssue.reason) ||
+                "Your YouTube Music session has expired or signed out."
+            );
+            btnResync.style.display = resyncBrowsers.has(lastBrowserSource) ? "inline-flex" : "none";
+          } else {
+            dot.className = "dot ok";
+            statusText.textContent = "Connected (" + data.authMode + ")";
+            btnResync.style.display = "none";
+            if (verify) {
+              showBanner("globalBanner", "ok", "Session verified live with YouTube Music!");
+            }
+          }
           accName.textContent = (data.account && data.account.accountName) || "Connected to YouTube Music";
           const handle = data.account && data.account.channelHandle ? " • " + data.account.channelHandle : "";
           accDetail.textContent = "Auth source: " + (data.browserSource || data.authMode) + handle + " — Ready in Amarok → Internet → YouTube Music";
@@ -581,11 +651,6 @@
             avatar.style.display = "none";
           }
           btnLogout.style.display = "inline-flex";
-          if (verify && data.verifyError) {
-            showBanner("globalBanner", "err", "Session warning: " + data.verifyError);
-          } else if (verify) {
-            showBanner("globalBanner", "ok", "Session verified live with YouTube Music!");
-          }
         } else {
           dot.className = "dot";
           statusText.textContent = "Not Signed In";
@@ -593,27 +658,52 @@
           accDetail.textContent = "Connect below to browse your Liked Music, Playlists, and Library in Amarok.";
           avatar.style.display = "none";
           btnLogout.style.display = "none";
+          btnResync.style.display = "none";
         }
 
-        // Populate browser list
+        // Populate browser list and auto-select current browser
         const select = document.getElementById("browserSelect");
         const currentVal = select.value;
+        const currentBrowser = await detectCurrentBrowser(data.currentBrowser || "");
         select.innerHTML = "";
-        const browsers = data.browsers && data.browsers.length
-          ? data.browsers
+        const browsers = (data.browsers && data.browsers.length
+          ? data.browsers.map(b => ({ ...b }))
           : [
               { id: "chrome", label: "Google Chrome" },
               { id: "chromium", label: "Chromium" },
               { id: "firefox", label: "Firefox" },
               { id: "brave", label: "Brave" },
-            ];
+            ]);
+        if (currentBrowser && !browsers.some(b => b.id === currentBrowser)) {
+          browsers.push({
+            id: currentBrowser,
+            label: BROWSER_LABELS[currentBrowser] || currentBrowser,
+            available: true,
+          });
+        }
+        const optionIds = new Set();
         for (const b of browsers) {
+          optionIds.add(b.id);
           const opt = document.createElement("option");
           opt.value = b.id;
-          opt.textContent = b.label + (b.available ? " (detected)" : "");
+          const suffix = b.id === currentBrowser
+            ? " (current browser)"
+            : (b.available ? " (detected)" : "");
+          opt.textContent = b.label + suffix;
           select.appendChild(opt);
         }
-        if (currentVal) select.value = currentVal;
+        if (browserManuallySelected && currentVal && optionIds.has(currentVal)) {
+          select.value = currentVal;
+        } else if (currentBrowser && optionIds.has(currentBrowser)) {
+          select.value = currentBrowser;
+        } else if (data.browserSource && optionIds.has(data.browserSource)) {
+          select.value = data.browserSource;
+        } else {
+          const firstAvail = browsers.find(b => b.available);
+          if (firstAvail && optionIds.has(firstAvail.id)) {
+            select.value = firstAvail.id;
+          }
+        }
 
         if (data.audioQuality) {
           document.getElementById("qualitySelect").value = data.audioQuality;
@@ -864,6 +954,47 @@
       }
     }
 
+    async function restartAmarok(bannerId = "npBanner") {
+      const btn = document.getElementById("btnRestartAmarok");
+      if (btn) btn.disabled = true;
+      showBanner(bannerId, "info", "Restarting Amarok and rotating Ampache session…");
+      try {
+        const res = await api("/api/amarok/restart", { method: "POST" });
+        if (res.nowPlaying) renderNowPlaying(res.nowPlaying);
+        showBanner(
+          bannerId,
+          "ok",
+          "Amarok restarted! Open Internet → Ampache (YouTube Music) to browse your refreshed library."
+        );
+      } catch (err) {
+        showBanner(bannerId, "err", err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function resyncBrowser() {
+      const btn = document.getElementById("btnResync");
+      const select = document.getElementById("browserSelect");
+      if (lastBrowserSource && select) {
+        select.value = lastBrowserSource;
+      }
+      if (btn) btn.disabled = true;
+      showBanner("globalBanner", "info", "Re-syncing session cookies from " + (lastBrowserSource || "browser") + "…");
+      try {
+        const ok = await connectBrowser();
+        if (ok) {
+          const msg = document.getElementById("browserBanner")?.textContent || "Browser session re-synced!";
+          showBanner("globalBanner", "ok", msg);
+        } else {
+          const errText = document.getElementById("browserBanner")?.textContent || "Could not re-sync browser session.";
+          showBanner("globalBanner", "err", errText);
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     async function connectBrowser() {
       const btn = document.getElementById("btnBrowserAuth");
       btn.disabled = true;
@@ -878,10 +1009,18 @@
             authuser: document.getElementById("authuserInput").value.trim() || "0",
           }),
         });
-        showBanner("browserBanner", "ok", "Connected as " + (res.accountName || "YouTube Music user") + "! Re-open YouTube Music in Amarok to see your library.");
         await refreshStatus(false);
+        showBanner(
+          "browserBanner",
+          "ok",
+          "Connected as " +
+            (res.accountName || "YouTube Music user") +
+            "! In Amarok, type and clear the Ampache search box (or expand a new folder) to refresh your library in place — or click '↻ Restart Amarok' if Amarok playback is stuck."
+        );
+        return true;
       } catch (err) {
         showBanner("browserBanner", "err", err.message);
+        return false;
       } finally {
         btn.disabled = false;
       }
@@ -896,9 +1035,15 @@
           method: "POST",
           body: JSON.stringify({ raw_headers: document.getElementById("headersInput").value }),
         });
-        showBanner("headersBanner", "ok", "Connected as " + (res.accountName || "YouTube Music user") + "!");
         document.getElementById("headersInput").value = "";
         await refreshStatus(false);
+        showBanner(
+          "headersBanner",
+          "ok",
+          "Connected as " +
+            (res.accountName || "YouTube Music user") +
+            "! In Amarok, type and clear the Ampache search box (or expand a new folder) to refresh your library in place — or click '↻ Restart Amarok' if Amarok playback is stuck."
+        );
       } catch (err) {
         showBanner("headersBanner", "err", err.message);
       } finally {
@@ -936,9 +1081,15 @@
       btn.disabled = true;
       try {
         const res = await api("/api/auth/oauth/complete", { method: "POST" });
-        showBanner("oauthBanner", "ok", "OAuth connected as " + (res.accountName || "YouTube Music user") + "!");
         document.getElementById("oauthCodeBox").style.display = "none";
         await refreshStatus(false);
+        showBanner(
+          "oauthBanner",
+          "ok",
+          "OAuth connected as " +
+            (res.accountName || "YouTube Music user") +
+            "! In Amarok, type and clear the Ampache search box (or expand a new folder) to refresh your library in place — or click '↻ Restart Amarok' if Amarok playback is stuck."
+        );
       } catch (err) {
         showBanner("oauthBanner", "err", err.message);
       } finally {
@@ -1032,7 +1183,11 @@
 
     async function clearCache() {
       await api("/api/cache/clear", { method: "POST" });
-      showBanner("settingsBanner", "ok", "In-memory catalog and stream URL caches cleared (offline audio files kept).");
+      showBanner(
+        "settingsBanner",
+        "ok",
+        "In-memory catalog/stream caches cleared and Ampache session rotated (offline audio files kept). Amarok's next query will refresh its YouTube Music tree."
+      );
     }
 
     async function runTestSearch() {
@@ -1075,7 +1230,8 @@
       }
     }
 
-    refreshStatus(false);
+    const autoVerify = new URLSearchParams(window.location.search).get("session_expired") === "1";
+    refreshStatus(autoVerify);
     loadCachedTracks();
     setInterval(pollNowPlaying, 3500);
   </script>

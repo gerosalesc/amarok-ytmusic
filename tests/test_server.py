@@ -461,3 +461,326 @@ def test_settings_validates_and_migrates_collection_dir(tmp_path: Path) -> None:
         r_stream = client.head("/stream/VidMigrate01")
         assert r_stream.status_code == 200
         assert r_stream.headers["x-amarok-ytmusic-cache"] == "HIT"
+
+
+def test_stream_proxy_retries_same_fresh_url_on_transient_403(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    import amarok_ytmusic.server as server_mod
+
+    monkeypatch.setattr(server_mod, "SAME_URL_403_RETRY_DELAYS", (0.01,))
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    settings = store.load()
+    settings.auto_import_metadata = False
+    settings.auto_import_collection = False
+    store.save(settings)
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    resolve_calls: list[bool] = []
+
+    async def fake_resolve(video_id: str, force_refresh: bool = False) -> ResolvedStream:
+        resolve_calls.append(force_refresh)
+        return ResolvedStream(
+            video_id=video_id,
+            url="https://mock-googlevideo.local/cold-edge.webm",
+            content_type="audio/webm",
+            content_length=10,
+            resolved_at=time.time(),
+            expires_at=9999999999.0,
+        )
+
+    app.state.resolver.resolve = AsyncMock(side_effect=fake_resolve)
+    get_attempts = 0
+
+    async def mock_send(
+        self: httpx.AsyncClient, request: httpx.Request, **kwargs
+    ) -> httpx.Response:
+        nonlocal get_attempts
+        get_attempts += 1
+        if get_attempts == 1:
+            return httpx.Response(403, content=b"", request=request)
+        return httpx.Response(
+            206,
+            content=b"0123456789",
+            headers={
+                "Content-Type": "audio/webm",
+                "Content-Range": "bytes 0-9/10",
+                "Content-Length": "10",
+            },
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", mock_send)
+
+    with TestClient(app) as client:
+        r = client.get("/stream/dQw4w9WgXcQ")
+        assert r.status_code == 200
+        assert r.content == b"0123456789"
+        assert get_attempts == 2
+        assert resolve_calls == [False, False]
+        assert True not in resolve_calls
+
+
+def test_stream_proxy_enforces_startup_deadline_for_amarok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+    import amarok_ytmusic.server as server_mod
+
+    monkeypatch.setattr(server_mod, "STREAM_START_DEADLINE_SECONDS", 0.25)
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    settings = store.load()
+    settings.auto_import_metadata = False
+    settings.auto_import_collection = False
+    store.save(settings)
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    async def slow_resolve(video_id: str, force_refresh: bool = False) -> ResolvedStream:
+        await asyncio.sleep(1.0)
+        return ResolvedStream(
+            video_id=video_id,
+            url="https://mock-googlevideo.local/too-late.webm",
+            content_type="audio/webm",
+            content_length=10,
+            expires_at=9999999999.0,
+        )
+
+    app.state.resolver.resolve = AsyncMock(side_effect=slow_resolve)
+
+    with TestClient(app) as client:
+        t0 = time.monotonic()
+        r = client.get(
+            "/stream/hhWxbqD45EM",
+            headers={"User-Agent": "GStreamer souphttpsrc 1.28.7"},
+        )
+        elapsed = time.monotonic() - t0
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "audio/wav"
+        assert r.content[:4] == b"RIFF"
+        assert elapsed < 0.8
+
+
+def test_stream_proxy_fast_skips_uncached_offline_and_plays_cached_track(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mutagen.mp4 import MP4
+    from amarok_ytmusic.metadata_store import CachedTrack
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    cache_dir = tmp_path / "offline_cache"
+    settings = store.load()
+    settings.collection_dir = str(cache_dir)
+    settings.auto_import_metadata = False
+    settings.auto_import_collection = False
+    store.save(settings)
+
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    m4a_path = _make_synthetic_m4a(
+        cache_dir / "Gustavo Cerati" / "Bocanada" / "Engaña.m4a",
+        "Ki7GrRTNYfU",
+        "Engaña",
+    )
+    app.state.metadata_store.upsert_metadata(
+        CachedTrack(
+            video_id="Ki7GrRTNYfU",
+            title="Engaña",
+            artist="Gustavo Cerati",
+            album="Bocanada",
+            local_file_path=str(m4a_path),
+        )
+    )
+
+    ydl_calls = 0
+
+    class OfflineYDL:
+        def __init__(self, opts: dict) -> None:
+            pass
+
+        def __enter__(self) -> OfflineYDL:
+            return self
+
+        def __exit__(self, *args) -> None:
+            pass
+
+        def extract_info(self, url: str, download: bool = False) -> dict:
+            nonlocal ydl_calls
+            ydl_calls += 1
+            raise RuntimeError("ERROR: Temporary failure in name resolution")
+
+    import yt_dlp
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", OfflineYDL)
+
+    with TestClient(app) as client:
+        # 1st uncached track trips offline cooldown and returns 120ms silent skip WAV
+        r1 = client.get("/stream/OffTrack001", headers={"User-Agent": "GStreamer souphttpsrc 1.28.7"})
+        assert r1.status_code == 200
+        assert r1.headers["content-type"] == "audio/wav"
+        assert r1.content[:4] == b"RIFF"
+        assert ydl_calls == 1
+
+        # 2nd uncached track fast-skips without calling YoutubeDL again
+        r2 = client.get("/stream/OffTrack002", headers={"User-Agent": "GStreamer souphttpsrc 1.28.7"})
+        assert r2.status_code == 200
+        assert r2.headers["content-type"] == "audio/wav"
+        assert r2.content[:4] == b"RIFF"
+        assert ydl_calls == 1
+
+        # Cached local track still plays immediately from disk while offline cooldown is active
+        r_cached = client.get("/stream/Ki7GrRTNYfU", headers={"User-Agent": "GStreamer souphttpsrc 1.28.7"})
+        assert r_cached.status_code == 200
+        assert r_cached.headers["x-amarok-ytmusic-cache"] == "HIT"
+        assert r_cached.headers["content-type"] == "audio/mp4"
+        streamed = tmp_path / "cached_offline.m4a"
+        streamed.write_bytes(r_cached.content)
+        assert MP4(str(streamed)).tags is None
+        assert ydl_calls == 1
+
+
+def test_api_amarok_restart_rotates_ampache_session(tmp_path: Path) -> None:
+    from amarok_ytmusic.mpris_monitor import NowPlayingState
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+    old_token = app.state.ampache.session_token
+
+    app.state.mpris.restart_amarok_sync = MagicMock(
+        return_value={
+            "ok": True,
+            "wasRunning": True,
+            "oldPid": 1234,
+            "newPid": 5678,
+            "amarokRunning": True,
+            "launchMethod": "dbus",
+            "forcedTerm": False,
+        }
+    )
+    app.state.mpris.refresh_once = AsyncMock(
+        return_value=NowPlayingState(amarok_running=True, playback_status="Stopped")
+    )
+
+    with TestClient(app) as client:
+        r = client.post("/api/amarok/restart")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is True
+        assert body["oldPid"] == 1234
+        assert body["newPid"] == 5678
+        assert body["amarokRunning"] is True
+        assert body["launchMethod"] == "dbus"
+        assert body["nowPlaying"]["amarok_running"] is True
+        assert app.state.ampache.session_token != old_token
+        app.state.mpris.restart_amarok_sync.assert_called_once_with()
+        app.state.mpris.refresh_once.assert_awaited_once_with(force=True)
+
+
+def test_api_status_reports_current_browser_from_headers(tmp_path: Path) -> None:
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    with TestClient(app) as client:
+        r_html = client.get("/")
+        assert r_html.status_code == 200
+        assert "detectCurrentBrowser" in r_html.text
+        assert "browserManuallySelected" in r_html.text
+
+        cases = [
+            (
+                {
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0",
+                },
+                "firefox",
+            ),
+            (
+                {
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0",
+                },
+                "edge",
+            ),
+            (
+                {
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36",
+                    "Sec-CH-UA": '"Chromium";v="134", "Not:A-Brand";v="24"',
+                },
+                "chromium",
+            ),
+            (
+                {
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36",
+                    "Sec-CH-UA": '"Chromium";v="134", "Google Chrome";v="134"',
+                },
+                "chrome",
+            ),
+        ]
+        for hdrs, expected in cases:
+            resp = client.get("/api/status", headers=hdrs)
+            assert resp.status_code == 200
+            assert resp.json()["currentBrowser"] == expected
+
+
+def test_session_issue_callback_status_now_playing_clear_and_open_ui(tmp_path: Path) -> None:
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    fake_yt = MagicMock()
+    fake_yt.get_library_playlists.side_effect = KeyError(
+        "Unable to find 'header' using path ['actions', 0]"
+    )
+    fake_yt.get_account_info.side_effect = KeyError(
+        "Unable to find 'header' using path ['actions', 0]"
+    )
+    fake_yt.get_library_albums.return_value = []
+    app.state.auth.is_authenticated = MagicMock(return_value=True)
+    app.state.auth.create_ytmusic = MagicMock(return_value=fake_yt)
+    app.state.auth.authenticate_from_browser = MagicMock(
+        return_value={"authenticated": True, "accountName": "Tester", "browser": "firefox"}
+    )
+
+    with TestClient(app) as client:
+        # Expanding playlists hits ytmusic_client.get_root_folders("") and trips notifier
+        r_amp = client.get(
+            "/ampache/server/xml.server.php",
+            params={"action": "artist_albums", "filter": "2"},
+        )
+        assert r_amp.status_code == 200
+
+        r_status = client.get("/api/status")
+        assert r_status.status_code == 200
+        assert r_status.json()["sessionIssue"]["active"] is True
+        assert "expired" in r_status.json()["sessionIssue"]["reason"].lower()
+
+        r_np = client.get("/api/now-playing")
+        assert r_np.status_code == 200
+        assert r_np.json()["sessionIssue"]["active"] is True
+
+        r_open = client.post("/api/open-ui")
+        assert r_open.status_code == 200
+        assert r_open.json()["ok"] is True
+        assert r_open.json()["url"].endswith("/?session_expired=1")
+
+        # Re-authenticating clears sessionIssue across both status and now-playing
+        r_auth = client.post("/api/auth/browser-extract", json={"browser": "firefox"})
+        assert r_auth.status_code == 200
+        assert client.get("/api/status").json()["sessionIssue"]["active"] is False
+        assert client.get("/api/now-playing").json()["sessionIssue"]["active"] is False
+
+        # Web UI handles ?session_expired=1 and Current Track QML exposes in-Amarok config & warning controls
+        r_html = client.get("/")
+        assert r_html.status_code == 200
+        assert "session_expired" in r_html.text
+
+    qml_path = (
+        Path(__file__).resolve().parent.parent
+        / "amarok_kpackage"
+        / "org.kde.amarok.currenttrack"
+        / "contents"
+        / "ui"
+        / "main.qml"
+    )
+    qml_text = qml_path.read_text(encoding="utf-8")
+    assert "openYtConfig" in qml_text
+    assert "ytSessionIssue" in qml_text
+    assert "Qt.openUrlExternally" in qml_text

@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 from .ampache_bridge import AmpacheBridge
-from .auth import AuthError, AuthManager, detect_browsers
+from .auth import AuthError, AuthManager, detect_browser_from_user_agent, detect_browsers, is_session_issue_error
 from .config import SettingsStore, configure_ipv4_preference, get_ipc_dir, validate_cache_dir
 from .ipc_watcher import IPCWatcher
 from .metadata_store import (
@@ -29,7 +29,8 @@ from .metadata_store import (
     format_last_played,
 )
 from .mpris_monitor import ALLOWED_CONTROLS, MPRISMonitor
-from .stream_resolver import StreamResolutionError, StreamResolver
+from .notifier import SessionAlertManager
+from .stream_resolver import StreamResolutionError, StreamResolver, is_network_offline_error
 from .track_importer import TrackImporter
 from .ytmusic_client import YTMusicCatalogClient
 
@@ -38,6 +39,9 @@ log = logging.getLogger("amarok_ytmusic.server")
 WEB_DIR = Path(__file__).parent / "web"
 CHUNK_SIZE = 65536
 UPSTREAM_RANGE_CHUNK = 512 * 1024  # 512 KiB chunks bypass YouTube single-stream CDN throttling
+STREAM_START_DEADLINE_SECONDS = 11.5  # Strictly below GStreamer souphttpsrc's 15s default timeout
+SAME_URL_403_RETRY_DELAYS = (0.35, 0.55)  # Fast same-URL retries for cold-edge CDN 403s
+FRESH_URL_MAX_AGE_SECONDS = 60.0  # Only retry same URL on 403 when freshly resolved in-process
 
 
 def _build_silent_wav(duration_ms: int = 120, sample_rate: int = 8000) -> bytes:
@@ -296,19 +300,22 @@ def create_app(
     settings_store = store or SettingsStore()
     auth_manager = AuthManager(settings_store)
     metadata_store = MetadataStore(settings_store.metadata_db_path)
+    notifier = SessionAlertManager(lambda: settings_store.load().base_url)
     importer = TrackImporter(auth_manager, metadata_store)
-    catalog = YTMusicCatalogClient(auth_manager)
-    resolver = StreamResolver(auth_manager)
+    catalog = YTMusicCatalogClient(auth_manager, on_session_issue=notifier.notify_session_issue)
+    resolver = StreamResolver(auth_manager, on_session_issue=notifier.notify_session_issue)
     ampache = AmpacheBridge(
         catalog,
         auth_manager,
         state_path=settings_store.ampache_state_path,
         metadata_store=metadata_store,
+        on_session_issue=notifier.notify_session_issue,
     )
     watcher = IPCWatcher(catalog, auth_manager, ipc_dir=ipc_dir or get_ipc_dir()) if enable_ipc else None
     mpris = MPRISMonitor(catalog, auth_manager, metadata_store=metadata_store, importer=importer)
 
     http_client: httpx.AsyncClient | None = None
+    last_bg_verify_at: float = 0.0
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -342,12 +349,23 @@ def create_app(
     # Expose components on app.state for testing and introspection
     app.state.auth = auth_manager
     app.state.metadata_store = metadata_store
+    app.state.notifier = notifier
     app.state.importer = importer
     app.state.catalog = catalog
     app.state.resolver = resolver
     app.state.ampache = ampache
     app.state.watcher = watcher
     app.state.mpris = mpris
+
+    async def _verify_session_on_handshake() -> None:
+        settings = settings_store.load()
+        try:
+            info = await asyncio.wait_for(asyncio.to_thread(auth_manager.verify_account), timeout=8.0)
+            _cache_profile_from_info(info, settings.auth_mode)
+            notifier.clear_session_issue()
+        except Exception as exc:
+            if is_session_issue_error(exc):
+                notifier.notify_session_issue(str(exc), open_browser=True)
 
     @app.api_route("/ampache/server/xml.server.php", methods=["GET", "POST"])
     @app.api_route("/server/xml.server.php", methods=["GET", "POST"])
@@ -357,8 +375,21 @@ def create_app(
         limit: int = Query(default=0),
         id: int = Query(default=0),
         rating: int = Query(default=-1),
+        auth: str = Query(default=""),
     ) -> Response:
-        xml_body = await asyncio.to_thread(ampache.handle_action, action, filter, limit, id, rating)
+        nonlocal last_bg_verify_at
+        if (
+            action.strip().lower() == "handshake"
+            and auth_manager.is_authenticated()
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            now_mono = time.monotonic()
+            if (now_mono - last_bg_verify_at) > 300.0:
+                last_bg_verify_at = now_mono
+                asyncio.create_task(_verify_session_on_handshake())
+        xml_body = await asyncio.to_thread(
+            ampache.handle_action, action, filter, limit, id, rating, auth_token=auth
+        )
         return Response(content=xml_body, media_type="application/xml; charset=utf-8")
 
     @app.get("/", response_class=HTMLResponse)
@@ -379,8 +410,12 @@ def create_app(
             )
 
     @app.get("/api/status")
-    async def api_status(verify: bool = False) -> dict[str, Any]:
+    async def api_status(request: Request, verify: bool = False) -> dict[str, Any]:
         settings = settings_store.load()
+        current_browser = detect_browser_from_user_agent(
+            request.headers.get("user-agent", ""),
+            request.headers.get("sec-ch-ua", ""),
+        )
         authenticated = auth_manager.is_authenticated()
         account: dict[str, Any] | None = None
         verify_error: str | None = None
@@ -401,8 +436,10 @@ def create_app(
                                 asyncio.to_thread(auth_manager.verify_account), timeout=6.0
                             )
                             _cache_profile_from_info(info, settings.auth_mode)
-                        except Exception:
-                            pass
+                            notifier.clear_session_issue()
+                        except Exception as exc:
+                            if is_session_issue_error(exc):
+                                notifier.notify_session_issue(str(exc), open_browser=True)
 
                     asyncio.create_task(_bg_refresh_profile())
                 else:
@@ -411,18 +448,24 @@ def create_app(
                             asyncio.to_thread(auth_manager.verify_account), timeout=3.0
                         )
                         _cache_profile_from_info(account, settings.auth_mode)
+                        notifier.clear_session_issue()
                     except (AuthError, asyncio.TimeoutError) as exc:
                         verify_error = str(exc) or "Timed out contacting YouTube Music (offline?)"
+                        if is_session_issue_error(exc):
+                            notifier.notify_session_issue(str(exc), open_browser=False)
             else:
                 try:
                     account = await asyncio.wait_for(
                         asyncio.to_thread(auth_manager.verify_account), timeout=8.0
                     )
                     _cache_profile_from_info(account, settings.auth_mode)
+                    notifier.clear_session_issue()
                 except asyncio.TimeoutError:
                     verify_error = "Timed out verifying session with YouTube Music (offline?)"
                 except AuthError as exc:
                     verify_error = str(exc)
+                    if is_session_issue_error(exc):
+                        notifier.notify_session_issue(str(exc), open_browser=False)
 
         cache_stats = await asyncio.to_thread(metadata_store.disk_stats)
         cache_stats["cacheDir"] = str(settings.resolved_collection_dir())
@@ -440,6 +483,8 @@ def create_app(
             "baseUrl": settings.base_url,
             "account": account,
             "verifyError": verify_error,
+            "sessionIssue": notifier.status_dict(),
+            "currentBrowser": current_browser,
             "browsers": [asdict(b) for b in detect_browsers()],
             "nowPlaying": mpris.state.to_dict(),
             "cacheStats": cache_stats,
@@ -458,7 +503,13 @@ def create_app(
             _cache_profile_from_info(info, "browser")
             catalog.clear_cache()
             resolver.clear_cache()
-            return info
+            ampache.rotate_session()
+            notifier.clear_session_issue()
+            return {
+                **info,
+                "ampacheSessionRotated": True,
+                "amarokRunning": mpris.state.amarok_running,
+            }
         except AuthError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -469,7 +520,13 @@ def create_app(
             _cache_profile_from_info(info, "browser")
             catalog.clear_cache()
             resolver.clear_cache()
-            return info
+            ampache.rotate_session()
+            notifier.clear_session_issue()
+            return {
+                **info,
+                "ampacheSessionRotated": True,
+                "amarokRunning": mpris.state.amarok_running,
+            }
         except AuthError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -489,7 +546,13 @@ def create_app(
             _cache_profile_from_info(info, "oauth")
             catalog.clear_cache()
             resolver.clear_cache()
-            return info
+            ampache.rotate_session()
+            notifier.clear_session_issue()
+            return {
+                **info,
+                "ampacheSessionRotated": True,
+                "amarokRunning": mpris.state.amarok_running,
+            }
         except AuthError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -499,6 +562,8 @@ def create_app(
         metadata_store.clear_user_profile()
         catalog.clear_cache()
         resolver.clear_cache()
+        ampache.rotate_session()
+        notifier.clear_session_issue()
         return {"ok": True}
 
     @app.post("/api/settings")
@@ -616,7 +681,15 @@ def create_app(
     @app.get("/api/now-playing")
     async def api_now_playing() -> dict[str, Any]:
         state = await mpris.refresh_once()
-        return state.to_dict()
+        return {**state.to_dict(), "sessionIssue": notifier.status_dict()}
+
+    @app.post("/api/open-ui")
+    async def api_open_ui() -> dict[str, Any]:
+        url = await asyncio.to_thread(
+            notifier.open_settings_ui,
+            session_expired=bool(notifier.status_dict().get("active")),
+        )
+        return {"ok": True, "url": url}
 
     @app.post("/api/mpris/control")
     async def api_mpris_control(req: MPRISControlRequest) -> dict[str, Any]:
@@ -627,6 +700,18 @@ def create_app(
             raise HTTPException(status_code=503, detail="Amarok is not reachable over MPRIS2 D-Bus")
         state = await mpris.refresh_once(force=True)
         return {"ok": True, "nowPlaying": state.to_dict()}
+
+    @app.post("/api/amarok/restart")
+    async def api_restart_amarok() -> dict[str, Any]:
+        catalog.clear_cache()
+        resolver.clear_cache()
+        ampache.rotate_session()
+        try:
+            result = await asyncio.to_thread(mpris.restart_amarok_sync)
+        except (RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        state = await mpris.refresh_once(force=True)
+        return {**result, "nowPlaying": state.to_dict()}
 
     @app.post("/api/tracks/{video_id}/rate")
     async def api_rate_track(video_id: str, req: RateTrackRequest) -> dict[str, Any]:
@@ -699,6 +784,7 @@ def create_app(
     async def api_clear_cache() -> dict[str, Any]:
         catalog.clear_cache()
         resolver.clear_cache()
+        ampache.rotate_session()
         return {"ok": True}
 
     @app.get("/api/search")
@@ -709,21 +795,67 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    async def _probe_stream_length(video_id: str) -> tuple[Any, int | None, str]:
+    def _remaining_budget(deadline: float | None) -> float | None:
+        if deadline is None:
+            return None
+        return deadline - time.monotonic()
+
+    async def _resolve_within_deadline(
+        video_id: str,
+        *,
+        force_refresh: bool = False,
+        deadline: float | None = None,
+    ) -> Any:
+        rem = _remaining_budget(deadline)
+        if rem is not None:
+            if rem <= 0.2:
+                raise StreamResolutionError(f"Exceeded startup deadline resolving {video_id}")
+            try:
+                return await asyncio.wait_for(
+                    resolver.resolve(video_id, force_refresh=force_refresh),
+                    timeout=rem,
+                )
+            except asyncio.TimeoutError as exc:
+                raise StreamResolutionError(
+                    f"Exceeded startup deadline resolving {video_id}"
+                ) from exc
+        return await resolver.resolve(video_id, force_refresh=force_refresh)
+
+    async def _probe_stream_length(
+        video_id: str, *, deadline: float | None = None
+    ) -> tuple[Any, int | None, str]:
         """Resolve stream metadata and ensure total content_length is known for chunked Range fetching."""
         assert http_client is not None
         for attempt in range(2):
-            stream = await resolver.resolve(video_id, force_refresh=(attempt == 1))
+            stream = await _resolve_within_deadline(
+                video_id, force_refresh=(attempt == 1), deadline=deadline
+            )
             if stream.content_length and stream.content_length > 0:
                 return stream, stream.content_length, stream.content_type
 
             upstream_headers = {
                 k: v for k, v in stream.http_headers.items() if k.lower() not in ("host", "accept-encoding")
             }
-            resp = await http_client.head(stream.url, headers=upstream_headers)
+            rem = _remaining_budget(deadline)
+            if rem is not None and rem <= 0.2:
+                raise StreamResolutionError(f"Exceeded startup deadline probing {video_id}")
+            head_coro = http_client.head(stream.url, headers=upstream_headers)
+            try:
+                resp = (
+                    await asyncio.wait_for(head_coro, timeout=rem)
+                    if rem is not None
+                    else await head_coro
+                )
+            except asyncio.TimeoutError as exc:
+                raise StreamResolutionError(f"Timed out probing {video_id}") from exc
             if resp.status_code in (403, 410) and attempt == 0:
-                resolver.invalidate(video_id)
-                continue
+                rem_after = _remaining_budget(deadline)
+                if rem_after is None or rem_after >= 3.0:
+                    resolver.invalidate(video_id)
+                    continue
+                raise StreamResolutionError(
+                    f"Upstream returned {resp.status_code} probing {video_id} with insufficient time to refresh"
+                )
             cl = resp.headers.get("content-length")
             mime = resp.headers.get("content-type") or stream.content_type
             total = int(cl) if (cl and cl.isdigit()) else None
@@ -736,37 +868,122 @@ def create_app(
         video_id: str,
         start: int,
         end: int,
+        *,
+        deadline: float | None = None,
     ) -> tuple[bytes, str]:
-        """Fetch an exact byte range from YouTube's CDN with automatic URL refresh & retry."""
+        """Fetch an exact byte range from YouTube's CDN with same-URL cold-edge 403 retry & URL refresh."""
         assert http_client is not None
         last_err: Exception | None = None
-        for attempt in range(3):
-            stream = await resolver.resolve(video_id, force_refresh=(attempt > 0))
+        max_resolve_attempts = 2
+        for resolve_attempt in range(max_resolve_attempts):
+            if resolve_attempt > 0:
+                rem = _remaining_budget(deadline)
+                if rem is not None and rem < 3.0:
+                    break
+            stream = await _resolve_within_deadline(
+                video_id, force_refresh=(resolve_attempt > 0), deadline=deadline
+            )
             upstream_headers = {
                 k: v for k, v in stream.http_headers.items() if k.lower() not in ("host", "accept-encoding")
             }
             upstream_headers["Range"] = f"bytes={start}-{end}"
-            try:
-                resp = await http_client.get(stream.url, headers=upstream_headers)
-                if resp.status_code in (403, 410) and attempt < 2:
-                    resolver.invalidate(video_id)
-                    log.info("Upstream returned %d on chunk %d-%d for %s; refreshing URL", resp.status_code, start, end, video_id)
+            is_fresh = (
+                stream.resolved_at > 0.0
+                and (time.time() - stream.resolved_at) < FRESH_URL_MAX_AGE_SECONDS
+            )
+            same_url_retries = len(SAME_URL_403_RETRY_DELAYS) if is_fresh else 0
+
+            should_refresh_url = False
+            for retry_idx in range(same_url_retries + 1):
+                rem = _remaining_budget(deadline)
+                if rem is not None and rem <= 0.2:
+                    last_err = last_err or StreamResolutionError(
+                        f"Exceeded startup deadline fetching chunk {start}-{end} for {video_id}"
+                    )
+                    break
+                try:
+                    get_coro = http_client.get(stream.url, headers=upstream_headers)
+                    resp = (
+                        await asyncio.wait_for(get_coro, timeout=rem)
+                        if rem is not None
+                        else await get_coro
+                    )
+                    if resp.status_code in (200, 206):
+                        data = resp.content
+                        mime = resp.headers.get("content-type") or stream.content_type
+                        # Guard against upstream returning full body (200) instead of slice (206)
+                        if resp.status_code == 200 and (start > 0 or len(data) > (end - start + 1)):
+                            data = data[start : end + 1]
+                        if data:
+                            return data, mime
+                        last_err = RuntimeError(f"Upstream HTTP {resp.status_code} empty body")
+                        break
+                    last_err = RuntimeError(f"Upstream HTTP {resp.status_code}")
+                    if resp.status_code == 403 and retry_idx < same_url_retries:
+                        delay = SAME_URL_403_RETRY_DELAYS[retry_idx]
+                        rem_sleep = _remaining_budget(deadline)
+                        if rem_sleep is not None and rem_sleep < delay + 0.5:
+                            should_refresh_url = True
+                            break
+                        log.info(
+                            "Upstream returned 403 on fresh URL for %s (chunk %d-%d); retrying same URL in %.2fs",
+                            video_id,
+                            start,
+                            end,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    if resp.status_code in (403, 410):
+                        should_refresh_url = True
+                    break
+                except asyncio.TimeoutError as exc:
+                    last_err = exc
+                    log.warning(
+                        "Upstream chunk %d-%d timed out for %s (resolve=%d, retry=%d)",
+                        start,
+                        end,
+                        video_id,
+                        resolve_attempt + 1,
+                        retry_idx,
+                    )
+                    break
+                except httpx.HTTPError as exc:
+                    last_err = exc
+                    log.warning(
+                        "Upstream chunk %d-%d failed for %s (resolve=%d, retry=%d): %s",
+                        start,
+                        end,
+                        video_id,
+                        resolve_attempt + 1,
+                        retry_idx,
+                        exc,
+                    )
+                    delay = 0.15 * (retry_idx + 1)
+                    rem_sleep = _remaining_budget(deadline)
+                    if rem_sleep is not None and rem_sleep < delay + 0.5:
+                        should_refresh_url = True
+                        break
+                    if retry_idx < same_url_retries:
+                        await asyncio.sleep(delay)
+                        continue
+                    should_refresh_url = True
+                    break
+
+            if should_refresh_url and resolve_attempt + 1 < max_resolve_attempts:
+                resolver.invalidate(video_id)
+                rem_after = _remaining_budget(deadline)
+                if rem_after is None or rem_after >= 3.0:
+                    log.info(
+                        "Upstream returned %s on chunk %d-%d for %s; refreshing URL",
+                        last_err,
+                        start,
+                        end,
+                        video_id,
+                    )
                     continue
-                if resp.status_code in (200, 206):
-                    data = resp.content
-                    mime = resp.headers.get("content-type") or stream.content_type
-                    # Guard against upstream returning full body (200) instead of slice (206)
-                    if resp.status_code == 200 and (start > 0 or len(data) > (end - start + 1)):
-                        data = data[start : end + 1]
-                    if data:
-                        return data, mime
-                last_err = RuntimeError(f"Upstream HTTP {resp.status_code}")
-            except httpx.HTTPError as exc:
-                last_err = exc
-                log.warning("Upstream chunk %d-%d failed for %s (attempt %d): %s", start, end, video_id, attempt + 1, exc)
-                if attempt == 1:
-                    resolver.invalidate(video_id)
-                await asyncio.sleep(0.15 * (attempt + 1))
+            break
+
         raise StreamResolutionError(f"Failed fetching chunk {start}-{end} for {video_id}: {last_err}")
 
     def _parse_range_header(range_header: str | None, total_size: int) -> tuple[int, int, bool] | None:
@@ -827,6 +1044,21 @@ def create_app(
             media_type="audio/wav",
         )
 
+    def _record_stream_failure(video_id: str, exc_or_reason: Exception | str) -> None:
+        if isinstance(exc_or_reason, httpx.ConnectError) or (
+            isinstance(exc_or_reason, Exception) and is_network_offline_error(exc_or_reason)
+        ):
+            resolver.mark_offline()
+        else:
+            resolver.mark_unplayable(video_id, str(exc_or_reason))
+
+    def _schedule_background_import(video_id: str, request: Request) -> None:
+        if request.method != "GET":
+            return
+        settings = settings_store.load()
+        if settings.auto_import_collection or settings.auto_import_metadata:
+            asyncio.create_task(importer.on_track_played(video_id, record_play=False))
+
     @app.api_route("/stream/{video_id}", methods=["GET", "HEAD"])
     async def stream_audio(video_id: str, request: Request) -> Response:
         # 1. Local-cache-first playback: serve directly from the offline cache folder whenever available.
@@ -839,25 +1071,25 @@ def create_app(
                 local_path, request, mask_mp4_tags=True, cache_header="HIT"
             )
 
-        # 2. Cache MISS: resolve and proxy upstream YouTube audio
+        # 2. Cache MISS: resolve and proxy upstream YouTube audio within a strict startup deadline
+        # so Amarok's GStreamer souphttpsrc never hits its 15s timeout and wedges the pipeline.
+        start_deadline = time.monotonic() + STREAM_START_DEADLINE_SECONDS
         try:
-            stream, total_size, media_type = await _probe_stream_length(video_id)
+            stream, total_size, media_type = await _probe_stream_length(
+                video_id, deadline=start_deadline
+            )
         except StreamResolutionError as exc:
             skip = _amarok_safe_skip_response(video_id, request, str(exc))
             if skip is not None:
+                _record_stream_failure(video_id, exc)
                 return skip
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, asyncio.TimeoutError) as exc:
             skip = _amarok_safe_skip_response(video_id, request, str(exc))
             if skip is not None:
+                _record_stream_failure(video_id, exc)
                 return skip
             raise HTTPException(status_code=502, detail=f"Upstream network error: {exc}") from exc
-
-        # Kick off background metadata + offline audio caching once the stream resolves cleanly.
-        if request.method == "GET":
-            settings = settings_store.load()
-            if settings.auto_import_collection or settings.auto_import_metadata:
-                asyncio.create_task(importer.on_track_played(video_id, record_play=False))
 
         range_header = request.headers.get("range")
 
@@ -886,14 +1118,20 @@ def create_app(
             # or fails completely we can still refresh cleanly or return a proper HTTP error status!
             first_end = min(req_start + UPSTREAM_RANGE_CHUNK - 1, req_end)
             try:
-                first_chunk, chunk_mime = await _fetch_upstream_chunk(video_id, req_start, first_end)
+                first_chunk, chunk_mime = await _fetch_upstream_chunk(
+                    video_id, req_start, first_end, deadline=start_deadline
+                )
                 if chunk_mime:
                     media_type = chunk_mime
-            except StreamResolutionError as exc:
+            except (StreamResolutionError, httpx.HTTPError, asyncio.TimeoutError) as exc:
                 skip = _amarok_safe_skip_response(video_id, request, str(exc))
                 if skip is not None:
+                    _record_stream_failure(video_id, exc)
                     return skip
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+            # Defer background metadata + offline caching until upstream playback starts cleanly.
+            _schedule_background_import(video_id, request)
 
             async def chunked_body_iter():
                 yield first_chunk
@@ -925,11 +1163,20 @@ def create_app(
         if range_header:
             upstream_headers["Range"] = range_header
         try:
+            rem = _remaining_budget(start_deadline)
+            if rem is not None and rem <= 0.2:
+                raise asyncio.TimeoutError(f"Exceeded startup deadline for {video_id}")
             req = http_client.build_request(request.method, stream.url, headers=upstream_headers)
-            upstream = await http_client.send(req, stream=True)
-        except httpx.HTTPError as exc:
+            send_coro = http_client.send(req, stream=True)
+            upstream = (
+                await asyncio.wait_for(send_coro, timeout=rem)
+                if rem is not None
+                else await send_coro
+            )
+        except (httpx.HTTPError, asyncio.TimeoutError) as exc:
             skip = _amarok_safe_skip_response(video_id, request, str(exc))
             if skip is not None:
+                _record_stream_failure(video_id, exc)
                 return skip
             raise HTTPException(status_code=502, detail=f"Upstream network error: {exc}") from exc
 
@@ -939,10 +1186,22 @@ def create_app(
             "X-Amarok-YTMusic-Cache": "MISS",
         }
         fb_mime = upstream.headers.get("content-type") or media_type
+        if upstream.status_code >= 400:
+            st = upstream.status_code
+            await upstream.aclose()
+            reason = f"Upstream HTTP {st}"
+            skip = _amarok_safe_skip_response(video_id, request, reason)
+            if skip is not None:
+                _record_stream_failure(video_id, reason)
+                return skip
+            return Response(status_code=st, headers=fb_headers, media_type=fb_mime)
+
         if request.method == "HEAD":
             st = upstream.status_code
             await upstream.aclose()
             return Response(status_code=st, headers=fb_headers, media_type=fb_mime)
+
+        _schedule_background_import(video_id, request)
 
         async def fallback_iter():
             try:
