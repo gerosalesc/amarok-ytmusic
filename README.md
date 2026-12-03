@@ -11,22 +11,25 @@
 - **Native Amarok Integration (`Ampache (YouTube Music)`)**:
   - Uses Amarok 3.3's compiled C++/KF6 `amarok_service_ampache` plugin—no KF6 C++ compilation required and immune to Amarok 3.3.3's upstream `KPluginMetaData` JS script-loader bug.
   - Browses **★ My Library** (*Liked Music*, *Library Songs*, *Quick Picks & Home*), **♫ My Playlists**, **◎ Saved Albums**, **⬇ Offline Cache** (*All Offline Songs*, *Offline Liked Songs*, plus offline search fallback), and live search via Amarok's filter bar.
-- **Local Web Authentication Dashboard (`http://127.0.0.1:18732`)**:
-  - **1-Click Browser Session Sync**: Sign in at `https://music.youtube.com` in Chrome, Chromium, Firefox, Brave, Vivaldi, or Edge (with full Google 2FA & passkey support) and sync session cookies locally in one click (supports KDE `KWallet 5/6` and `GNOME Keyring`).
+- **Local Web Authentication & Control Dashboard (`http://127.0.0.1:18732`)**:
+  - **Auto-Detected 1-Click Browser Session Sync**: Sign in at `https://music.youtube.com` in Chrome, Chromium, Firefox (including XDG `~/.config/mozilla/firefox`, Flatpak, and Snap profiles), Brave, Vivaldi, Edge, or Opera (with full Google 2FA & passkey support). Opening the dashboard automatically detects and pre-selects the browser you are currently using (supporting KDE `KWallet 5/6` and `GNOME Keyring`), so you can sync cookies in one click.
+  - **Automatic Session-Expiry Desktop Alerts & Auto-Open**: When `amarok-ytmusic` detects an expired or logged-out YouTube Music session, it displays a native KDE desktop notification (`org.freedesktop.Notifications` / `notify-send`) and automatically opens `http://127.0.0.1:18732/?session_expired=1` (with a 10-minute anti-spam cooldown and offline error suppression) where **↻ Re-sync Browser** re-authenticates in one click.
+  - **In-Place Ampache Reload & 1-Click Amarok Restart**: Re-authenticating or clearing caches rotates the Ampache session token so Amarok triggers `reauthenticate()` automatically on the next catalog query—and the dashboard also includes a **↻ Restart Amarok** D-Bus button to cleanly restart Amarok if its GStreamer pipeline ever wedges.
   - **Paste Request Headers**: Universal DevTools fallback.
   - **Google OAuth (TV Client)**: Optional device-code flow.
   - All credentials are stored strictly locally in `~/.config/amarok-ytmusic/` with `0600` permissions.
 - **Never-Expiring Playlist Streams, Anti-Throttling Proxy & GStreamer Seeking**:
   - Every track gets a permanent local proxy URL (`http://127.0.0.1:18732/stream/<videoId>`), so saved Amarok playlists never expire.
-  - Resolves fresh YouTube audio URLs just-in-time via `yt-dlp[default]` (`yt-dlp-ejs` + auto-discovered `deno`/`node`/`bun` JS runtime for YouTube Music Premium 256+ kbps streams, with automatic cookie-less fallback when no JS runtime is installed and automatic retry if an upstream signed URL expires with `HTTP 403/410`).
+  - Resolves fresh YouTube audio URLs just-in-time via `yt-dlp[default]` (`yt-dlp-ejs` + auto-discovered `deno`/`node`/`bun` JS runtime for YouTube Music Premium 256+ kbps streams, reading `cookies.txt` into memory via `StringIO` so `yt-dlp` never overwrites or corrupts disk cookies, with automatic cookie-less fallback and cold-edge `HTTP 403` same-URL retries).
   - Streams upstream YouTube CDN audio in 512 KiB HTTP `Range` chunks to bypass YouTube's single-connection throttling (~32 KB/s) and pause timeouts, while exposing full `HTTP 206 Partial Content` (`Range` / `Accept-Ranges: bytes`) seeking to Amarok's GStreamer engine.
-  - **Amarok-Safe Skip Guard**: If a track is genuinely deleted or region-blocked, returns a 120 ms silent WAV (`audio/wav`) to Amarok/GStreamer so it hits a clean `EOS` and advances to the next track instead of triggering Amarok 3.3.3's `EngineGstPipeline::cb_error()` wedge bug (non-Amarok HTTP clients still receive standard `404`/`502`).
+  - **Startup Deadline & Offline/Unplayable Fast-Skip Guard**: Bounds stream startup to `11.5s` (safely below GStreamer `souphttpsrc`'s `15s` timeout) and fast-skips uncached tracks when offline or definitively unavailable by returning a 120 ms silent WAV (`audio/wav`) to Amarok/GStreamer—keeping locally cached tracks playing uninterrupted instead of tripping Amarok 3.3.3's `EngineGstPipeline::cb_error()` wedge bug (non-Amarok HTTP clients still receive standard `404`/`502`).
 - **MPRIS2 Live Sync, Scrobbling, Two-Way Ratings & Lyrics**:
   - Monitors Amarok's `org.mpris.MediaPlayer2.Player` D-Bus interface in real time (`mpris_monitor.py`).
   - **YouTube Music History Scrobbling**: Automatically reports tracks played in Amarok (`>= 15s`) to your YouTube Music listening history so your recommendations stay up to date.
   - **Two-Way Like / Fine-Grained Star Rating Sync**: Click any star (0–5★ / half-stars) directly inside Amarok's **Current Track** panel—even when playing from `Ampache (YouTube Music)`—to persist exact ratings locally, tag imported `.m4a` files (`FMPS_Rating`), and sync 4–5★ Likes / 1★ Dislikes back to YouTube Music.
-  - **Live Local Score, Play History, Cover Art & Lyrics in Amarok Context Applets**:
-    - Installs user-level KDE `KPackage` overrides for Amarok's **Current Track** (`org.kde.amarok.currenttrack`) and **Lyrics** (`org.kde.amarok.lyrics`) applets (`~/.var/app/org.kde.amarok/data/kpackage/amarok/`).
+  - **In-Amarok Config & Session Warning + Live Local Stats in Context Applets**:
+    - Installs user-level KDE `KPackage` overrides for Amarok's **Current Track** (`org.kde.amarok.currenttrack`) and **Lyrics** (`org.kde.amarok.lyrics`) applets (`~/.local/share/kpackage/amarok/` for native installs and `~/.var/app/org.kde.amarok/data/kpackage/amarok/` for Flatpak).
+    - Adds a compact **⚙** settings button directly inside Amarok's **Current Track** panel to open `http://127.0.0.1:18732/`, plus a **YT Music: Sign In** warning button whenever a session expiration is detected.
     - Because Amarok 3.3.3's `AmpacheTrack` returns an empty dummy `Statistics` object, the enhanced **Current Track** applet bridges live local history (`Play Count`, Amarok `Score`, `Last played`), clickable 5-star rating, high-res cover art, and real artist/album names straight from SQLite + Amarok's Local Collection D-Bus (`org.kde.amarok.Collection.Query`)—while leaving non-YouTube local tracks 100% stock.
     - The enhanced **Lyrics** applet displays YouTube Music lyrics directly inside Amarok's built-in Lyrics pane whenever Amarok's built-in lyrics engine is empty.
   - **Persistent Ampache IDs**: Saves assigned album/song IDs in `~/.config/amarok-ytmusic/ampache_state.json` so queued tracks and collection IDs survive daemon restarts.
@@ -81,8 +84,9 @@ flowchart LR
 
 ## Prerequisites
 
-- **Linux / KDE Plasma** with **Amarok 3.3+**:
+- **Linux / KDE Plasma** with **Amarok 3.3+** (native system package or Flatpak):
   ```bash
+  # Example (Flatpak):
   flatpak install flathub org.kde.amarok
   ```
 - **Python 3.11+** and **[uv](https://docs.astral.sh/uv/)** package manager.
@@ -141,31 +145,38 @@ amarok-ytmusic uninstall
 ## Step-by-Step Usage
 
 ### 1. Authenticate with YouTube Music
-Open **http://127.0.0.1:18732** in your browser:
+Open **http://127.0.0.1:18732** in your browser (or click the **⚙** button in Amarok's **Current Track** panel):
 - **1-Click Browser Session (Recommended)**:
-  1. Make sure you are signed in at [music.youtube.com](https://music.youtube.com) in your desktop browser (Chrome, Chromium, Firefox, Brave, etc.).
-  2. Select your browser in the dropdown and click **Connect Browser Session**.
+  1. Make sure you are signed in at [music.youtube.com](https://music.youtube.com) in your desktop browser (Chrome, Chromium, Firefox, Brave, Vivaldi, Edge, or Opera).
+  2. The **Browser** dropdown automatically detects and selects the browser you have the page open in — just click **Connect Browser Session**.
 - **Alternative (CLI)**:
   ```bash
-  amarok-ytmusic auth --browser chrome
+  amarok-ytmusic auth --browser firefox   # or chrome, chromium, brave, ...
   ```
 - **Alternative (Paste Request Headers)**:
   Open `music.youtube.com` → `F12` (Network tab) → filter by `/browse` → copy Request Headers from any `POST` to `/youtubei/v1/browse` and paste them into the **Paste Request Headers** tab.
 
+### Refreshing an Expired Session
+- Whenever your Google/YouTube cookies expire or sign out, the daemon automatically displays a desktop notification and opens **`http://127.0.0.1:18732/?session_expired=1`** (you can also click **YT Music: Sign In** in Amarok's **Current Track** panel).
+- Click **↻ Re-sync Browser** at the top of the dashboard to re-extract fresh cookies from your signed-in browser in one click.
+- **Reloading Amarok's library after re-auth**: Re-syncing automatically rotates the Ampache session token so Amarok's next server query reloads cleanly—just type and clear the **Enter search terms here** filter box (or expand an uncached folder), or click **↻ Restart Amarok** on the dashboard if playback was stuck.
+
 ### 2. Launch (or Restart) Amarok
 > [!IMPORTANT]
-> Closing Amarok's window with the `×` button only hides it to the KDE system tray (`HiddenOnExit=true`). Use **Amarok → Quit (`Ctrl+Q`)** before relaunching so Amarok reloads its configuration.
+> Closing Amarok's window with the `×` button only hides it to the KDE system tray (`HiddenOnExit=true`). Use **Amarok → Quit (`Ctrl+Q`)** before relaunching—or click **↻ Restart Amarok** in the web dashboard—so Amarok reloads plugins and applets cleanly.
 
 ```bash
-flatpak run org.kde.amarok
+amarok                     # native install
+flatpak run org.kde.amarok # Flatpak install
 ```
 
 ### 3. Browse & Stream in Amarok
 1. In Amarok's left pane, navigate to **Media Sources → Internet → Ampache (YouTube Music)**.
 2. Expand any category:
-   - **`★ YouTube Music — My Library`** → *Liked Music*, *Library Songs*, *Quick Picks & Home*
+   - **`★ YouTube Music — My Library`** → *Liked Music*, *Library Songs*, *Quick Picks & Home* (automatically falls back to locally cached tracks if offline or temporarily unavailable)
    - **`♫ YouTube Music — My Playlists`** → All your personal playlists
    - **`◎ YouTube Music — Saved Albums`** → Albums saved in your library
+   - **`⬇ YouTube Music — Offline Cache`** → *All Offline Songs* & *Offline Liked Songs* (available 100% offline anytime)
 3. Or type any artist/song into the **Enter search terms here** filter box at the top of the pane to search YouTube Music live:
    - Returns **real matching Artists** (expand any artist to browse their **★ Top Songs**, complete **Albums** with release years, and **Singles & EPs**) alongside **`★ Search: <query>`** (**★ Top Songs**, **★ Videos & Live**, matching Albums, and matching Playlists).
    - **Multi-word search tip:** Amarok 3.3.3's built-in `AmpacheServiceQueryMaker::addFilter()` has an upstream bug where unquoted spaces overwrite earlier words (so `gustavo cerati` only sends `cerati`). Wrap multi-word queries in quotes (**`"gustavo cerati"`**) or join terms with `+` / `_` (**`gustavo+cerati`** / **`gustavo_cerati`**) to send all search terms cleanly.
@@ -236,13 +247,14 @@ amarok-ytmusic/
 │   ├── installer.py                # Cross-distro `setup` / `uninstall` (Amarok config, applets & systemd)
 │   ├── ipc_watcher.py              # Atomic directory/file IPC watcher for ScriptableService
 │   ├── metadata_store.py           # SQLite cache for rich song metadata, user profile & play stats
-│   ├── mpris_monitor.py            # MPRIS2 D-Bus monitor, auto-importer, scrobbler & rating sync
+│   ├── mpris_monitor.py            # MPRIS2 & Amarok D-Bus monitor, restart helper, scrobbler & rating sync
+│   ├── notifier.py                 # Desktop session-expiry notifications (FreeDesktop D-Bus) & browser auto-open
 │   ├── server.py                   # FastAPI application, cover cache & Range-capable /stream proxy
 │   ├── stream_resolver.py          # yt-dlp stream resolver with TTL cache & multi-mode fallback
 │   ├── track_importer.py           # On-play metadata fetcher & Amarok FMPS-tagged M4A importer
 │   ├── ytmusic_client.py           # ytmusicapi catalog client with rating, history & lyrics
 │   └── web/index.html              # Single-file dark-mode Web Auth, Now-Playing & Cache UI
-├── tests/                          # Pytest unit & integration test suite (48 tests)
+├── tests/                          # Pytest unit & integration test suite (70 tests)
 ├── install.sh                      # Automated installer (uv + Amarok config + systemd user service)
 └── pyproject.toml                  # Package metadata and dependencies
 ```
@@ -266,8 +278,11 @@ uv run pytest -v
     - **Server Address**: `http://127.0.0.1:18732/ampache`
     - **Username**: `ytmusic`
     - **Password**: `ytmusic`
-- **Playlists or Library stopped updating after logging out of Google in your browser**:
-  - Open **http://127.0.0.1:18732** and click **Connect Browser Session** again to refresh your cookies, then click **Clear Cache**.
+- **Session expired or only cached tracks appear in `Ampache (YouTube Music)`**:
+  - When YouTube Music signs out or expires cookies, the daemon normally raises a desktop notification and opens **http://127.0.0.1:18732/?session_expired=1** automatically (or click **YT Music: Sign In** / **⚙** inside Amarok's **Current Track** panel).
+  - Sign in at `music.youtube.com` if needed, click **↻ Re-sync Browser**, and then type and clear the Amarok Ampache search box (or click **↻ Restart Amarok** on the dashboard) to reload your full YouTube Music collection.
+- **Amarok stops playing both local and YouTube Music tracks after sleep/resume or an audio error**:
+  - Amarok 3.3.3's GStreamer pipeline does not always reset after a PipeWire target change or stream timeout. Click **↻ Restart Amarok** in the **Now Playing** section of **http://127.0.0.1:18732** (or press `Ctrl+Q` in Amarok and relaunch).
 
 ---
 
