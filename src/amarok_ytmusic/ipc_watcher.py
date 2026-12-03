@@ -16,13 +16,13 @@ import json
 import logging
 import os
 import shutil
-import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
 from .auth import AuthManager
 from .config import get_ipc_dir
+from .notifier import open_browser_url
 from .ytmusic_client import YTMusicCatalogClient
 
 log = logging.getLogger("amarok_ytmusic.ipc")
@@ -172,15 +172,7 @@ class IPCWatcher:
             return {"ok": True}
         if op == "open_auth":
             url = settings.base_url
-            try:
-                subprocess.Popen(
-                    ["xdg-open", url],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-            except Exception as exc:
-                log.warning("Could not launch xdg-open for %s: %s", url, exc)
+            open_browser_url(url)
             return {"ok": True, "url": url}
         return {"ok": False, "error": f"Unknown IPC op: {op}"}
 
