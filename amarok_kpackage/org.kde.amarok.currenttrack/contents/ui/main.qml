@@ -209,16 +209,31 @@ AmarokQml.Applet {
 
     RowLayout {
         id: ytHeaderControls
-        anchors.top: parent.top
-        anchors.right: parent.right
-        anchors.margins: Kirigami.Units.smallSpacing
-        spacing: Kirigami.Units.smallSpacing
+        parent: applet
         z: 10
+        spacing: Kirigami.Units.smallSpacing
 
-        Button {
+        readonly property Item _collapseBtn: (applet.appletHeader && applet.appletHeader.children.length > 0)
+            ? applet.appletHeader.children[applet.appletHeader.children.length - 1]
+            : null
+        readonly property real _rightAnchorX: (applet.appletHeader && _collapseBtn && _collapseBtn.x > 0)
+            ? (applet.appletHeader.x + _collapseBtn.x)
+            : (applet.appletHeader
+                ? (applet.appletHeader.x + applet.appletHeader.width - applet.appletHeader.height)
+                : (applet.width - applet.padding))
+
+        x: Math.max(applet.padding, _rightAnchorX - Kirigami.Units.smallSpacing - width)
+        y: applet.appletHeader
+            ? Math.round(applet.appletHeader.y + (applet.appletHeader.height - height) / 2)
+            : applet.padding
+
+        ToolButton {
+            id: ytSessionWarningButton
             visible: applet.ytSessionIssue
             icon.name: "dialog-warning"
             text: i18n("YT Music: Sign In")
+            display: applet.width >= 420 ? AbstractButton.TextBesideIcon : AbstractButton.IconOnly
+            Layout.alignment: Qt.AlignVCenter
             ToolTip.text: applet.ytSessionReason || i18n("YouTube Music session expired — click to refresh")
             ToolTip.visible: hovered
             ToolTip.delay: Qt.styleHints.mousePressAndHoldInterval
@@ -226,9 +241,11 @@ AmarokQml.Applet {
             onClicked: applet.openYtConfig()
         }
 
-        Button {
-            flat: true
+        ToolButton {
+            id: ytSettingsButton
             icon.name: "configure"
+            display: AbstractButton.IconOnly
+            Layout.alignment: Qt.AlignVCenter
             ToolTip.text: i18n("YouTube Music Settings (http://127.0.0.1:18732)")
             ToolTip.visible: hovered
             ToolTip.delay: Qt.styleHints.mousePressAndHoldInterval

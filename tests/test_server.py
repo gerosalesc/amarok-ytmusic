@@ -784,3 +784,6 @@ def test_session_issue_callback_status_now_playing_clear_and_open_ui(tmp_path: P
     assert "openYtConfig" in qml_text
     assert "ytSessionIssue" in qml_text
     assert "Qt.openUrlExternally" in qml_text
+    assert "parent: applet" in qml_text
+    assert "applet.appletHeader" in qml_text
+    assert "ToolButton" in qml_text
