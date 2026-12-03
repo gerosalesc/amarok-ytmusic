@@ -18,7 +18,12 @@ from .ampache_bridge import parse_duration_seconds
 from .auth import AuthManager
 from .config import validate_cache_dir
 from .metadata_store import CachedTrack, MetadataStore, amarok_rating_to_like_status
-from .stream_resolver import StreamResolver, VIDEO_ID_RE
+from .stream_resolver import (
+    StreamResolver,
+    VIDEO_ID_RE,
+    is_cookie_auth_bot_error,
+    load_cookiefile_for_ytdlp,
+)
 from .ytmusic_client import _best_thumbnail, _extract_album_name, _join_artists, _safe_year
 
 log = logging.getLogger("amarok_ytmusic.importer")
@@ -352,8 +357,11 @@ class TrackImporter:
             target_m4a.unlink()
 
         settings = self.auth.get_settings()
+        skip_cookies_remaining = False
         last_err: Exception | None = None
         for use_cookies, fast_tv in attempts:
+            if use_cookies and skip_cookies_remaining:
+                continue
             opts: dict[str, Any] = {
                 "quiet": True,
                 "no_warnings": True,
@@ -366,8 +374,10 @@ class TrackImporter:
             }
             if settings.use_ipv4_only():
                 opts["source_address"] = "0.0.0.0"
-            if use_cookies and cookies_path.exists():
-                opts["cookiefile"] = str(cookies_path)
+            if use_cookies:
+                cookie_buf = load_cookiefile_for_ytdlp(cookies_path)
+                if cookie_buf is not None:
+                    opts["cookiefile"] = cookie_buf
             target_url = watch_url
             if fast_tv:
                 opts["extractor_args"] = {
@@ -386,6 +396,8 @@ class TrackImporter:
                         return downloaded
             except Exception as exc:
                 last_err = exc
+                if use_cookies and is_cookie_auth_bot_error(exc):
+                    skip_cookies_remaining = True
                 log.warning(
                     "Audio cache download failed for %s (cookies=%s, fast_tv=%s): %s",
                     video_id,

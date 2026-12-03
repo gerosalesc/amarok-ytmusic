@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import os
 import re
@@ -10,7 +11,7 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .auth import AuthManager
 
@@ -19,7 +20,72 @@ log = logging.getLogger("amarok_ytmusic.stream")
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 DEFAULT_STREAM_TTL = 2.5 * 3600  # YouTube signed URLs typically live ~6h; refresh after 2.5h
 MAX_STREAM_CACHE_ENTRIES = 500
-RESOLVE_TIMEOUT_SECONDS = 13.5  # Stay safely below GStreamer souphttpsrc's 15s default timeout
+RESOLVE_TIMEOUT_SECONDS = 10.0  # Stay safely below GStreamer souphttpsrc's 15s default timeout
+COOKIE_BOT_COOLDOWN_SECONDS = 300.0  # Pause failed cookie attempts for 5 minutes unless cookies change
+NETWORK_OFFLINE_COOLDOWN_SECONDS = 25.0  # Fast-skip uncached tracks while YouTube/DNS is unreachable
+UNPLAYABLE_CACHE_TTL_SECONDS = 60.0  # Fast-skip recently failed/unavailable uncached tracks
+
+_COOKIE_BOT_ERROR_MARKERS = (
+    "sign in to confirm",
+    "not a bot",
+    "login required",
+    "cookies",
+)
+
+_NETWORK_OFFLINE_MARKERS = (
+    "getaddrinfo failed",
+    "temporary failure in name resolution",
+    "name or service not known",
+    "network is unreachable",
+    "failed to resolve",
+    "no route to host",
+    "connection refused",
+    "failed to establish a new connection",
+    "unable to download webpage",
+    "urlopen error",
+)
+
+_VIDEO_UNAVAILABLE_MARKERS = (
+    "this video is unavailable",
+    "video unavailable",
+    "private video",
+    "members-only",
+    "join this channel",
+    "video has been removed",
+    "account associated with this video has been terminated",
+    "not available in your country",
+)
+
+
+def load_cookiefile_for_ytdlp(cookies_path: Path) -> io.StringIO | None:
+    """Read cookies.txt into an in-memory StringIO so yt-dlp.close() never overwrites the disk file."""
+    if not cookies_path.exists():
+        return None
+    try:
+        text = cookies_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if not text.strip():
+        return None
+    return io.StringIO(text)
+
+
+def is_cookie_auth_bot_error(exc: Exception) -> bool:
+    """Return True when yt-dlp fails due to rejected/bot-flagged or expired cookies."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _COOKIE_BOT_ERROR_MARKERS)
+
+
+def is_network_offline_error(exc: Exception) -> bool:
+    """Return True when an exception indicates DNS failure or unreachable YouTube network."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _NETWORK_OFFLINE_MARKERS)
+
+
+def is_video_unavailable_error(exc: Exception) -> bool:
+    """Return True when yt-dlp reports the video itself is unavailable/private/removed/geo-blocked."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _VIDEO_UNAVAILABLE_MARKERS)
 
 
 @dataclass
@@ -33,6 +99,7 @@ class ResolvedStream:
     ext: str = ""
     abr: float | None = None
     expires_at: float = 0.0
+    resolved_at: float = 0.0
 
 
 class StreamResolutionError(RuntimeError):
@@ -56,16 +123,66 @@ def _guess_mime(ext: str, acodec: str) -> str:
 class StreamResolver:
     """Resolves YouTube Music video IDs to fresh upstream audio URLs via yt-dlp."""
 
-    def __init__(self, auth_manager: AuthManager) -> None:
+    def __init__(
+        self,
+        auth_manager: AuthManager,
+        on_session_issue: Callable[[str], None] | None = None,
+    ) -> None:
         self.auth = auth_manager
+        self._on_session_issue = on_session_issue
         self._cache: dict[str, ResolvedStream] = {}
         self._inflight: dict[str, asyncio.Task[ResolvedStream]] = {}
+        self._cookies_cooldown_until: float = 0.0
+        self._cookies_cooldown_mtime: float = 0.0
+        self._offline_cooldown_until: float = 0.0
+        self._unplayable: dict[str, tuple[float, str]] = {}
 
     def invalidate(self, video_id: str) -> None:
         self._cache.pop(video_id, None)
+        self._unplayable.pop(video_id, None)
 
     def clear_cache(self) -> None:
         self._cache.clear()
+        self._unplayable.clear()
+        self._cookies_cooldown_until = 0.0
+        self._cookies_cooldown_mtime = 0.0
+        self._offline_cooldown_until = 0.0
+
+    def mark_unplayable(
+        self,
+        video_id: str,
+        reason: str,
+        ttl: float = UNPLAYABLE_CACHE_TTL_SECONDS,
+    ) -> None:
+        """Cache a recently unplayable video_id briefly so subsequent probes/skips complete in <1ms."""
+        now_mono = time.monotonic()
+        if len(self._unplayable) >= MAX_STREAM_CACHE_ENTRIES:
+            expired = [k for k, (exp, _) in self._unplayable.items() if now_mono >= exp]
+            for k in expired:
+                self._unplayable.pop(k, None)
+            if len(self._unplayable) >= MAX_STREAM_CACHE_ENTRIES:
+                oldest = min(self._unplayable, key=lambda k: self._unplayable[k][0])
+                self._unplayable.pop(oldest, None)
+        self._unplayable[video_id] = (now_mono + ttl, reason)
+
+    def mark_offline(self, ttl: float = NETWORK_OFFLINE_COOLDOWN_SECONDS) -> None:
+        """Activate a short offline fast-skip cooldown so uncached tracks yield immediately."""
+        self._offline_cooldown_until = max(self._offline_cooldown_until, time.monotonic() + ttl)
+
+    def _cookies_allowed(self, cookies_path: Path) -> bool:
+        if not cookies_path.exists():
+            return False
+        if time.monotonic() < self._cookies_cooldown_until:
+            try:
+                mtime = cookies_path.stat().st_mtime
+            except OSError:
+                return False
+            if mtime != self._cookies_cooldown_mtime:
+                self._cookies_cooldown_until = 0.0
+                self._cookies_cooldown_mtime = 0.0
+                return True
+            return False
+        return True
 
     async def resolve(self, video_id: str, force_refresh: bool = False) -> ResolvedStream:
         if not VIDEO_ID_RE.match(video_id):
@@ -75,11 +192,29 @@ class StreamResolver:
             cached = self._cache.get(video_id)
             if cached and time.time() < cached.expires_at:
                 return cached
+            now_mono = time.monotonic()
+            unplayable_entry = self._unplayable.get(video_id)
+            if unplayable_entry is not None:
+                exp, reason = unplayable_entry
+                if now_mono < exp:
+                    raise StreamResolutionError(
+                        f"Track {video_id} recently unavailable ({reason}); fast-skipping"
+                    )
+                self._unplayable.pop(video_id, None)
+            if now_mono < self._offline_cooldown_until:
+                raise StreamResolutionError(
+                    f"YouTube Music unreachable (offline fast-skip active) for {video_id}"
+                )
 
         # Deduplicate concurrent HEAD + GET requests from GStreamer for the same track
         existing = self._inflight.get(video_id)
         if existing and not existing.done() and not force_refresh:
-            return await existing
+            try:
+                return await asyncio.wait_for(asyncio.shield(existing), timeout=RESOLVE_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError as exc:
+                raise StreamResolutionError(
+                    f"Timed out resolving YouTube Music stream for {video_id} after {RESOLVE_TIMEOUT_SECONDS:.0f}s"
+                ) from exc
 
         task = asyncio.create_task(asyncio.to_thread(self._resolve_sync, video_id))
         # Consume late exceptions if wait_for(shield(task)) times out before the worker thread finishes
@@ -87,6 +222,8 @@ class StreamResolver:
         self._inflight[video_id] = task
         try:
             resolved = await asyncio.wait_for(asyncio.shield(task), timeout=RESOLVE_TIMEOUT_SECONDS)
+            self._unplayable.pop(video_id, None)
+            self._offline_cooldown_until = 0.0
             if len(self._cache) >= MAX_STREAM_CACHE_ENTRIES:
                 now = time.time()
                 expired = [k for k, v in self._cache.items() if now >= v.expires_at]
@@ -142,8 +279,10 @@ class StreamResolver:
 
         opts = dict(base_opts)
         cookies_path = self.auth.store.cookies_txt_path
-        if use_cookies and cookies_path.exists():
-            opts["cookiefile"] = str(cookies_path)
+        if use_cookies:
+            cookie_buf = load_cookiefile_for_ytdlp(cookies_path)
+            if cookie_buf is not None:
+                opts["cookiefile"] = cookie_buf
         if fast_tv:
             # Skip webpage + initial_data + multi-client config downloads (web_creator/web_music) that take 6-12s;
             # tv_samsung against www.youtube.com with cookies + deno resolves Music Premium 256+ kbps audio in ~1.8-2.5s.
@@ -178,6 +317,7 @@ class StreamResolver:
 
         headers = dict(chosen.get("http_headers") or info.get("http_headers") or {})
         filesize = chosen.get("filesize") or chosen.get("filesize_approx")
+        now = time.time()
 
         return ResolvedStream(
             video_id=str(info.get("id") or ""),
@@ -188,7 +328,8 @@ class StreamResolver:
             title=str(info.get("title") or ""),
             ext=ext,
             abr=float(chosen["abr"]) if chosen.get("abr") is not None else None,
-            expires_at=time.time() + DEFAULT_STREAM_TTL,
+            expires_at=now + DEFAULT_STREAM_TTL,
+            resolved_at=now,
         )
 
     def _resolve_sync(self, video_id: str) -> ResolvedStream:
@@ -209,29 +350,42 @@ class StreamResolver:
             base_opts["source_address"] = "0.0.0.0"
 
         watch_url = f"https://music.youtube.com/watch?v={video_id}"
-        has_cookies = cookies_path.exists()
+        use_cookies_now = self._cookies_allowed(cookies_path)
         has_js = self._has_js_runtime()
 
         # yt-dlp's authenticated web clients require a JS runtime (deno/node/bun) to solve YouTube's
         # signature/n challenges; without one, cookie-less extraction (android_vr etc.) resolves audio cleanly.
         # When both cookies and a JS runtime are present, try fast tv_samsung first (~3s, supports Music Premium
         # 256+ kbps audio) before falling back to cookie-less and full default cookie extraction.
-        if has_cookies and has_js:
+        if use_cookies_now and has_js:
             attempts: list[tuple[bool, bool]] = [(True, True), (False, False), (True, False)]
-        elif has_cookies:
+        elif use_cookies_now:
             attempts = [(False, False), (True, False)]
         else:
             attempts = [(False, False)]
 
         log.info(
-            "Resolving YouTube Music audio stream for %s (quality=%s, js_runtime=%s)",
+            "Resolving YouTube Music audio stream for %s (quality=%s, js_runtime=%s, cookies=%s)",
             video_id,
             settings.audio_quality,
             has_js,
+            use_cookies_now,
         )
 
+        deadline = time.monotonic() + RESOLVE_TIMEOUT_SECONDS
+        skip_cookies_remaining = False
+        saw_unavailable_with_cookies = False
         last_err: Exception | None = None
-        for use_cookies, fast_tv in attempts:
+        for idx, (use_cookies, fast_tv) in enumerate(attempts):
+            if idx > 0 and time.monotonic() >= deadline:
+                log.warning(
+                    "Stopping remaining yt-dlp fallback attempts for %s after %.1fs budget",
+                    video_id,
+                    RESOLVE_TIMEOUT_SECONDS,
+                )
+                break
+            if use_cookies and skip_cookies_remaining:
+                continue
             try:
                 resolved = self._extract_with_opts(
                     watch_url, base_opts, use_cookies=use_cookies, fast_tv=fast_tv
@@ -240,12 +394,53 @@ class StreamResolver:
                 return resolved
             except Exception as exc:
                 last_err = exc
-                log.warning(
-                    "yt-dlp resolution failed for %s (cookies=%s, fast_tv=%s): %s",
-                    video_id,
-                    use_cookies,
-                    fast_tv,
-                    exc,
-                )
+                if is_network_offline_error(exc):
+                    self.mark_offline()
+                    log.warning(
+                        "YouTube unreachable resolving %s (activating %.0fs offline fast-skip): %s",
+                        video_id,
+                        NETWORK_OFFLINE_COOLDOWN_SECONDS,
+                        exc,
+                    )
+                    break
+                if use_cookies and is_cookie_auth_bot_error(exc):
+                    skip_cookies_remaining = True
+                    self._cookies_cooldown_until = time.monotonic() + COOKIE_BOT_COOLDOWN_SECONDS
+                    try:
+                        self._cookies_cooldown_mtime = cookies_path.stat().st_mtime
+                    except OSError:
+                        self._cookies_cooldown_mtime = 0.0
+                    log.warning(
+                        "YouTube rejected saved cookies for %s (pausing cookie auth for %.0fs; "
+                        "re-sync browser cookies in Web UI if needed): %s",
+                        video_id,
+                        COOKIE_BOT_COOLDOWN_SECONDS,
+                        exc,
+                    )
+                    if self._on_session_issue and self.auth.is_authenticated():
+                        self._on_session_issue(str(exc))
+                elif is_video_unavailable_error(exc):
+                    log.warning(
+                        "yt-dlp resolution failed for %s (cookies=%s, fast_tv=%s): %s",
+                        video_id,
+                        use_cookies,
+                        fast_tv,
+                        exc,
+                    )
+                    if use_cookies:
+                        saw_unavailable_with_cookies = True
+                    elif (not use_cookies_now) or saw_unavailable_with_cookies:
+                        break
+                else:
+                    log.warning(
+                        "yt-dlp resolution failed for %s (cookies=%s, fast_tv=%s): %s",
+                        video_id,
+                        use_cookies,
+                        fast_tv,
+                        exc,
+                    )
+
+        if last_err is not None and is_video_unavailable_error(last_err):
+            self.mark_unplayable(video_id, str(last_err))
 
         raise StreamResolutionError(f"yt-dlp failed for {video_id}: {last_err}") from last_err
