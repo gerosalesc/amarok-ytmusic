@@ -147,3 +147,18 @@ def test_user_rating_score_refinement_and_local_merge(tmp_path: Path) -> None:
     assert format_last_played(now - 20, now=now) == "Just now"
     assert format_last_played(now - 300, now=now) == "5 minutes ago"
     assert format_last_played(now - 7200, now=now) == "2 hours ago"
+
+
+def test_metadata_store_closes_sqlite_connections(tmp_path: Path) -> None:
+    import os
+
+    store = MetadataStore(tmp_path / "metadata_cache.db")
+    store.upsert_metadata(CachedTrack(video_id="FdTest00001", title="FD Check"))
+
+    fd_dir = Path("/proc/self/fd")
+    before = len(os.listdir(fd_dir))
+    for _ in range(50):
+        assert store.get_track("FdTest00001") is not None
+        assert store.stats_summary()["totalTracks"] == 1
+    after = len(os.listdir(fd_dir))
+    assert after - before <= 2
