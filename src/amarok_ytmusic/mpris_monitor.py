@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
+import shutil
+import signal
+import subprocess
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import quoteattr
 
 from jeepney import DBusAddress, Properties, new_method_call
 from jeepney.io.blocking import open_dbus_connection
+from jeepney.wrappers import unwrap_msg
 
 from .auth import AuthManager
 from .metadata_store import MetadataStore, format_last_played
@@ -35,6 +41,26 @@ COLLECTION_ADDR = DBusAddress(
     "/Collection",
     bus_name=AMAROK_COLLECTION_BUS,
     interface="org.kde.amarok.Collection",
+)
+DBUS_ADDR = DBusAddress(
+    "/org/freedesktop/DBus",
+    bus_name="org.freedesktop.DBus",
+    interface="org.freedesktop.DBus",
+)
+AMAROK_MAIN_APP_ADDR = DBusAddress(
+    "/MainApplication",
+    bus_name=AMAROK_COLLECTION_BUS,
+    interface="org.kde.amarok.App",
+)
+AMAROK_MPRIS_ROOT_ADDR = DBusAddress(
+    MPRIS_OBJECT_PATH,
+    bus_name=AMAROK_BUS_NAME,
+    interface="org.mpris.MediaPlayer2",
+)
+AMAROK_FDO_APP_ADDR = DBusAddress(
+    "/org/kde/amarok",
+    bus_name=AMAROK_COLLECTION_BUS,
+    interface="org.freedesktop.Application",
 )
 
 STREAM_VID_RE = re.compile(r"/stream/([A-Za-z0-9_-]{6,20})(?:$|\?)")
@@ -108,6 +134,98 @@ def rating_float_to_like_status(rating: float) -> str | None:
     if rating <= 0.25:  # 1 star in Amarok
         return "DISLIKE"
     return "INDIFFERENT"  # 2 or 3 stars
+
+
+def _get_amarok_pid_dbus() -> int | None:
+    """Return Amarok's Unix PID from the session D-Bus daemon, or None if not running."""
+    try:
+        with open_dbus_connection(bus="SESSION") as conn:
+            for bus_name in (AMAROK_COLLECTION_BUS, AMAROK_BUS_NAME):
+                try:
+                    msg = new_method_call(DBUS_ADDR, "GetConnectionUnixProcessID", "s", (bus_name,))
+                    reply = conn.send_and_get_reply(msg, timeout=1.5)
+                    body = unwrap_msg(reply)
+                    if body:
+                        pid = int(body[0])
+                        if pid > 0:
+                            return pid
+                except Exception:
+                    continue
+    except Exception:
+        return None
+    return None
+
+
+def _is_flatpak_pid(pid: int | None) -> bool:
+    """Check whether a running process is executing inside a Flatpak sandbox."""
+    if not pid:
+        return False
+    try:
+        return Path(f"/proc/{pid}/root/.flatpak-info").exists()
+    except OSError:
+        return False
+
+
+def _pid_alive(pid: int) -> bool:
+    """Return True if a process ID currently exists."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _quit_amarok_dbus() -> bool:
+    """Request a graceful Amarok exit over D-Bus."""
+    for addr, method in ((AMAROK_MAIN_APP_ADDR, "quit"), (AMAROK_MPRIS_ROOT_ADDR, "Quit")):
+        try:
+            with open_dbus_connection(bus="SESSION") as conn:
+                reply = conn.send_and_get_reply(new_method_call(addr, method), timeout=2.0)
+                unwrap_msg(reply)
+                return True
+        except Exception as exc:
+            log.debug("D-Bus %s call on %s did not return cleanly: %s", method, addr.bus_name, exc)
+    return False
+
+
+def _launch_amarok_dbus_or_exec(is_flatpak: bool = False) -> str:
+    """Start Amarok via D-Bus activation or direct subprocess fallback."""
+    if not is_flatpak:
+        try:
+            with open_dbus_connection(bus="SESSION") as conn:
+                msg = new_method_call(AMAROK_FDO_APP_ADDR, "Activate", "a{sv}", ({},))
+                reply = conn.send_and_get_reply(msg, timeout=5.0)
+                unwrap_msg(reply)
+                return "dbus"
+        except Exception as exc:
+            log.warning("D-Bus activation for Amarok failed, falling back to binary launch: %s", exc)
+
+    if is_flatpak:
+        flatpak_bin = shutil.which("flatpak")
+        if flatpak_bin:
+            subprocess.Popen(
+                [flatpak_bin, "run", "org.kde.amarok"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return "flatpak"
+
+    amarok_bin = shutil.which("amarok")
+    if amarok_bin:
+        subprocess.Popen(
+            [amarok_bin],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return "exec"
+
+    raise RuntimeError("Could not launch Amarok via D-Bus or executable")
 
 
 @dataclass
@@ -247,6 +365,66 @@ class MPRISMonitor:
         except Exception as exc:
             log.warning("MPRIS2 command %s failed: %s", command, exc)
             return False
+
+    def restart_amarok_sync(
+        self, quit_timeout: float = 5.0, start_timeout: float = 8.0
+    ) -> dict[str, Any]:
+        """Gracefully quit Amarok (with SIGTERM fallback if wedged) and relaunch it cleanly."""
+        old_pid = _get_amarok_pid_dbus()
+        was_running = old_pid is not None
+        is_flatpak = _is_flatpak_pid(old_pid)
+        forced_term = False
+
+        if was_running:
+            _quit_amarok_dbus()
+            quit_deadline = time.monotonic() + max(0.0, quit_timeout)
+            exited = False
+            while True:
+                dbus_pid = _get_amarok_pid_dbus()
+                proc_alive = bool(old_pid and _pid_alive(old_pid))
+                if dbus_pid is None and not proc_alive:
+                    exited = True
+                    break
+                if time.monotonic() >= quit_deadline:
+                    break
+                time.sleep(0.2)
+
+            if not exited and old_pid is not None:
+                try:
+                    os.kill(old_pid, signal.SIGTERM)
+                    forced_term = True
+                except ProcessLookupError:
+                    pass
+                term_deadline = time.monotonic() + 3.0
+                while time.monotonic() < term_deadline:
+                    if _get_amarok_pid_dbus() is None and not _pid_alive(old_pid):
+                        break
+                    time.sleep(0.2)
+
+            time.sleep(0.3)
+
+        launch_method = _launch_amarok_dbus_or_exec(is_flatpak=is_flatpak)
+
+        new_pid: int | None = None
+        start_deadline = time.monotonic() + max(0.0, start_timeout)
+        while True:
+            candidate = _get_amarok_pid_dbus()
+            if candidate is not None and candidate != old_pid:
+                new_pid = candidate
+                break
+            if time.monotonic() >= start_deadline:
+                break
+            time.sleep(0.25)
+
+        return {
+            "ok": True,
+            "wasRunning": was_running,
+            "oldPid": old_pid,
+            "newPid": new_pid,
+            "amarokRunning": new_pid is not None,
+            "launchMethod": launch_method,
+            "forcedTerm": forced_term,
+        }
 
     async def refresh_once(self, force: bool = False) -> NowPlayingState:
         async with self._lock:

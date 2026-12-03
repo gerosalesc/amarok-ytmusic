@@ -190,3 +190,67 @@ async def test_mpris_ignores_transient_dbus_miss_and_never_double_scrobbles(tmp_
     await asyncio.sleep(0.05)
     assert catalog.report_playback_history.call_count == 1
     assert meta_store.get_track("pknZlCdgZf4").play_count == 1
+
+
+def test_restart_amarok_sync_graceful_quit_and_launch(tmp_path: Path, monkeypatch) -> None:
+    import amarok_ytmusic.mpris_monitor as mpris_mod
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    auth = AuthManager(store)
+    catalog = YTMusicCatalogClient(auth)
+    monitor = MPRISMonitor(catalog, auth)
+
+    # Initial PID 1111 -> exits on first poll after quit -> launches PID 2222
+    pid_sequence = iter([1111, None, 2222])
+    monkeypatch.setattr(mpris_mod, "_get_amarok_pid_dbus", lambda: next(pid_sequence))
+    monkeypatch.setattr(mpris_mod, "_is_flatpak_pid", lambda pid: False)
+    monkeypatch.setattr(mpris_mod, "_pid_alive", lambda pid: False)
+    quit_mock = MagicMock(return_value=True)
+    launch_mock = MagicMock(return_value="dbus")
+    monkeypatch.setattr(mpris_mod, "_quit_amarok_dbus", quit_mock)
+    monkeypatch.setattr(mpris_mod, "_launch_amarok_dbus_or_exec", launch_mock)
+    monkeypatch.setattr(mpris_mod.time, "sleep", lambda _sec: None)
+
+    res = monitor.restart_amarok_sync(quit_timeout=2.0, start_timeout=2.0)
+    assert res == {
+        "ok": True,
+        "wasRunning": True,
+        "oldPid": 1111,
+        "newPid": 2222,
+        "amarokRunning": True,
+        "launchMethod": "dbus",
+        "forcedTerm": False,
+    }
+    quit_mock.assert_called_once()
+    launch_mock.assert_called_once_with(is_flatpak=False)
+
+
+def test_restart_amarok_sync_when_not_running(tmp_path: Path, monkeypatch) -> None:
+    import amarok_ytmusic.mpris_monitor as mpris_mod
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    auth = AuthManager(store)
+    catalog = YTMusicCatalogClient(auth)
+    monitor = MPRISMonitor(catalog, auth)
+
+    pid_sequence = iter([None, 3333])
+    monkeypatch.setattr(mpris_mod, "_get_amarok_pid_dbus", lambda: next(pid_sequence))
+    monkeypatch.setattr(mpris_mod, "_is_flatpak_pid", lambda pid: False)
+    quit_mock = MagicMock(return_value=True)
+    launch_mock = MagicMock(return_value="dbus")
+    monkeypatch.setattr(mpris_mod, "_quit_amarok_dbus", quit_mock)
+    monkeypatch.setattr(mpris_mod, "_launch_amarok_dbus_or_exec", launch_mock)
+    monkeypatch.setattr(mpris_mod.time, "sleep", lambda _sec: None)
+
+    res = monitor.restart_amarok_sync(quit_timeout=2.0, start_timeout=2.0)
+    assert res == {
+        "ok": True,
+        "wasRunning": False,
+        "oldPid": None,
+        "newPid": 3333,
+        "amarokRunning": True,
+        "launchMethod": "dbus",
+        "forcedTerm": False,
+    }
+    quit_mock.assert_not_called()
+    launch_mock.assert_called_once_with(is_flatpak=False)
