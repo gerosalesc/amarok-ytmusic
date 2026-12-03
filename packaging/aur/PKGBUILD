@@ -1,6 +1,6 @@
 # Maintainer: German Rosales <rosalesgermane@gmail.com>
 pkgname=amarok-ytmusic
-pkgver=0.1.1
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="YouTube Music streaming, offline cache & web-auth integration bridge for Amarok 3.3+ (KDE)"
 arch=('any')
@@ -33,7 +33,7 @@ source=(
     "${pkgname}.service"
 )
 sha256sums=(
-    'e9e0622e234ea9d9273fe7580d1de58129522dce587652e51aeff0408b6ab148'
+    'SKIP'
     'ce552f26cb5e020dd637f17f3a181b5efa32c2cfec6623266fcbd6ed5c7efc04'
 )
 
