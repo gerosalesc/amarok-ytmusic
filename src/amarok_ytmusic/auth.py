@@ -36,16 +36,122 @@ class AuthError(RuntimeError):
     """Raised when YouTube Music authentication fails."""
 
 
+_TRANSIENT_NETWORK_MARKERS = (
+    "getaddrinfo failed",
+    "temporary failure in name resolution",
+    "name or service not known",
+    "network is unreachable",
+    "failed to resolve",
+    "no route to host",
+    "connection refused",
+    "failed to establish a new connection",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection aborted",
+    "remote end closed",
+    "unable to download webpage",
+    "urlopen error",
+    "ssl:",
+    "proxyerror",
+)
+
+_SESSION_EXPIRED_MARKERS = (
+    "unable to find 'header'",
+    "get music premium",
+    "session has expired",
+    "logged out",
+    "login required",
+    "sign in to confirm",
+    "not a bot",
+    "cookies are no longer valid",
+    "401",
+    "unauthorized",
+    "please sign in",
+)
+
+
+def is_session_issue_error(exc_or_msg: Exception | str) -> bool:
+    """Return True when an error indicates expired/logged-out YouTube Music auth rather than network failure."""
+    msg = str(exc_or_msg or "").lower()
+    if not msg:
+        return False
+    if any(marker in msg for marker in _TRANSIENT_NETWORK_MARKERS):
+        return False
+    return any(marker in msg for marker in _SESSION_EXPIRED_MARKERS)
+
+
 def detect_browsers() -> list[DetectedBrowser]:
     """Detect locally installed Linux browsers that yt-dlp can read cookies from."""
     home = Path.home()
     candidates = [
-        ("chrome", "Google Chrome", ["google-chrome", "google-chrome-stable"], [home / ".config/google-chrome"]),
-        ("chromium", "Chromium", ["chromium", "chromium-browser"], [home / ".config/chromium"]),
-        ("firefox", "Firefox", ["firefox"], [home / ".mozilla/firefox", home / ".var/app/org.mozilla.firefox/.mozilla/firefox"]),
-        ("brave", "Brave", ["brave-browser", "brave"], [home / ".config/BraveSoftware/Brave-Browser"]),
-        ("vivaldi", "Vivaldi", ["vivaldi", "vivaldi-stable"], [home / ".config/vivaldi"]),
-        ("edge", "Microsoft Edge", ["microsoft-edge", "microsoft-edge-stable"], [home / ".config/microsoft-edge"]),
+        (
+            "chrome",
+            "Google Chrome",
+            ["google-chrome", "google-chrome-stable"],
+            [
+                home / ".config/google-chrome",
+                home / ".var/app/com.google.Chrome/config/google-chrome",
+            ],
+        ),
+        (
+            "chromium",
+            "Chromium",
+            ["chromium", "chromium-browser"],
+            [
+                home / ".config/chromium",
+                home / ".var/app/org.chromium.Chromium/config/chromium",
+                home / "snap/chromium/common/chromium",
+            ],
+        ),
+        (
+            "firefox",
+            "Firefox",
+            ["firefox"],
+            [
+                home / ".config/mozilla/firefox",
+                home / ".mozilla/firefox",
+                home / ".var/app/org.mozilla.firefox/.mozilla/firefox",
+                home / ".var/app/org.mozilla.firefox/config/mozilla/firefox",
+                home / "snap/firefox/common/.mozilla/firefox",
+            ],
+        ),
+        (
+            "brave",
+            "Brave",
+            ["brave-browser", "brave"],
+            [
+                home / ".config/BraveSoftware/Brave-Browser",
+                home / ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser",
+            ],
+        ),
+        (
+            "vivaldi",
+            "Vivaldi",
+            ["vivaldi", "vivaldi-stable"],
+            [
+                home / ".config/vivaldi",
+                home / ".var/app/com.vivaldi.Vivaldi/config/vivaldi",
+            ],
+        ),
+        (
+            "edge",
+            "Microsoft Edge",
+            ["microsoft-edge", "microsoft-edge-stable"],
+            [
+                home / ".config/microsoft-edge",
+                home / ".var/app/com.microsoft.Edge/config/microsoft-edge",
+            ],
+        ),
+        (
+            "opera",
+            "Opera",
+            ["opera"],
+            [
+                home / ".config/opera",
+                home / ".var/app/com.opera.Opera/config/opera",
+            ],
+        ),
     ]
     found: list[DetectedBrowser] = []
     for bid, label, bins, dirs in candidates:
@@ -54,6 +160,38 @@ def detect_browsers() -> list[DetectedBrowser]:
         if existing_dir or has_bin:
             found.append(DetectedBrowser(id=bid, label=label, available=bool(existing_dir), profile_hint=existing_dir))
     return found
+
+
+def detect_browser_from_user_agent(user_agent: str, sec_ch_ua: str = "") -> str:
+    """Identify which supported browser opened the Web UI using Client Hints and User-Agent."""
+    ch = (sec_ch_ua or "").lower()
+    if ch:
+        for marker, browser_id in (
+            ("brave", "brave"),
+            ("microsoft edge", "edge"),
+            ("vivaldi", "vivaldi"),
+            ("opera", "opera"),
+            ("google chrome", "chrome"),
+            ("chromium", "chromium"),
+        ):
+            if marker in ch:
+                return browser_id
+
+    ua = (user_agent or "").lower()
+    if not ua:
+        return ""
+    for markers, browser_id in (
+        (("firefox/", "fxios/"), "firefox"),
+        (("edg/", "edga/", "edgios/"), "edge"),
+        (("vivaldi/",), "vivaldi"),
+        (("opr/", "opera/"), "opera"),
+        (("brave",), "brave"),
+        (("chromium/",), "chromium"),
+        (("chrome/", "crios/"), "chrome"),
+    ):
+        if any(m in ua for m in markers):
+            return browser_id
+    return ""
 
 
 def cookies_to_netscape(cookies: list[http.cookiejar.Cookie]) -> str:
@@ -185,6 +323,11 @@ class AuthManager:
                 "accountPhotoUrl": info.get("accountPhotoUrl", ""),
             }
         except Exception as exc:
+            if is_session_issue_error(exc):
+                raise AuthError(
+                    "Your YouTube Music session has expired or signed out. "
+                    "Click Re-sync / Connect Browser Session below to sign in again."
+                ) from exc
             raise AuthError(f"Saved credentials could not be verified: {exc}") from exc
 
     def authenticate_from_browser(
