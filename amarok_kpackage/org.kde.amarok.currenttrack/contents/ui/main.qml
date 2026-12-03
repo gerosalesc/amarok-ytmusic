@@ -38,8 +38,19 @@ AmarokQml.Applet {
     property string ytPlayCount: "0"
     property string ytScore: "0"
     property string ytLastPlayed: "Never"
+    property bool ytSessionIssue: false
+    property string ytSessionReason: ""
     property int _ytReqSeq: 0
     property double _lastRateAt: 0
+
+    function openYtConfig() {
+        var targetUrl = ytBridgeBase + (ytSessionIssue ? "/?session_expired=1" : "/");
+        if (!Qt.openUrlExternally(targetUrl)) {
+            var xhr = new XMLHttpRequest();
+            xhr.open("POST", ytBridgeBase + "/api/open-ui");
+            xhr.send();
+        }
+    }
 
     function resetYtState() {
         ytActive = false;
@@ -56,10 +67,6 @@ AmarokQml.Applet {
     }
 
     function fetchYtNowPlaying() {
-        if (CurrentTrackEngine.track === "") {
-            resetYtState();
-            return;
-        }
         var seq = ++_ytReqSeq;
         var xhr = new XMLHttpRequest();
         xhr.open("GET", ytBridgeBase + "/api/now-playing");
@@ -72,11 +79,20 @@ AmarokQml.Applet {
             }
             if (xhr.status !== 200) {
                 // Daemon offline or unavailable: seamlessly fall back to stock CurrentTrackEngine
+                ytSessionIssue = false;
+                ytSessionReason = "";
                 resetYtState();
                 return;
             }
             try {
                 var data = JSON.parse(xhr.responseText);
+                if (data && data.sessionIssue) {
+                    ytSessionIssue = Boolean(data.sessionIssue.active);
+                    ytSessionReason = String(data.sessionIssue.reason || "");
+                } else {
+                    ytSessionIssue = false;
+                    ytSessionReason = "";
+                }
                 if (!data || !data.is_ytmusic || !data.video_id || CurrentTrackEngine.track === "") {
                     resetYtState();
                     return;
@@ -180,6 +196,45 @@ AmarokQml.Applet {
         repeat: true
         running: CurrentTrackEngine.track !== ""
         onTriggered: applet.fetchYtNowPlaying()
+    }
+
+    // Lightweight idle poll so session expiry warnings appear even when playback is stopped
+    Timer {
+        id: ytIdlePoll
+        interval: 15000
+        repeat: true
+        running: CurrentTrackEngine.track === ""
+        onTriggered: applet.fetchYtNowPlaying()
+    }
+
+    RowLayout {
+        id: ytHeaderControls
+        anchors.top: parent.top
+        anchors.right: parent.right
+        anchors.margins: Kirigami.Units.smallSpacing
+        spacing: Kirigami.Units.smallSpacing
+        z: 10
+
+        Button {
+            visible: applet.ytSessionIssue
+            icon.name: "dialog-warning"
+            text: i18n("YT Music: Sign In")
+            ToolTip.text: applet.ytSessionReason || i18n("YouTube Music session expired — click to refresh")
+            ToolTip.visible: hovered
+            ToolTip.delay: Qt.styleHints.mousePressAndHoldInterval
+            hoverEnabled: true
+            onClicked: applet.openYtConfig()
+        }
+
+        Button {
+            flat: true
+            icon.name: "configure"
+            ToolTip.text: i18n("YouTube Music Settings (http://127.0.0.1:18732)")
+            ToolTip.visible: hovered
+            ToolTip.delay: Qt.styleHints.mousePressAndHoldInterval
+            hoverEnabled: true
+            onClicked: applet.openYtConfig()
+        }
     }
 
     // album art
