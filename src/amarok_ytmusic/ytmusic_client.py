@@ -6,9 +6,9 @@ import html
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
-from .auth import AuthManager
+from .auth import AuthManager, is_session_issue_error
 
 log = logging.getLogger("amarok_ytmusic.client")
 
@@ -134,9 +134,18 @@ def _folder_info_html(title: str, subtitle: str, cover_url: str = "") -> str:
 class YTMusicCatalogClient:
     """Provides level-1 folders and level-0 tracks for Amarok's YouTube Music service."""
 
-    def __init__(self, auth_manager: AuthManager) -> None:
+    def __init__(
+        self,
+        auth_manager: AuthManager,
+        on_session_issue: Callable[[str], None] | None = None,
+    ) -> None:
         self.auth = auth_manager
+        self._on_session_issue = on_session_issue
         self._cache: dict[str, tuple[float, Any]] = {}
+
+    def _maybe_report_session_issue(self, exc: Exception) -> None:
+        if self._on_session_issue and self.auth.is_authenticated() and is_session_issue_error(exc):
+            self._on_session_issue(str(exc))
 
     def clear_cache(self) -> None:
         self._cache.clear()
@@ -223,6 +232,7 @@ class YTMusicCatalogClient:
             return [f.to_dict() for f in folders]
 
         yt = self.auth.create_ytmusic()
+        had_error = False
 
         # Core personal sections
         folders.append(
@@ -267,6 +277,8 @@ class YTMusicCatalogClient:
                     )
                 )
         except Exception as exc:
+            had_error = True
+            self._maybe_report_session_issue(exc)
             log.warning("Failed to fetch library playlists: %s", exc)
             folders.append(
                 CatalogFolder(
@@ -295,10 +307,12 @@ class YTMusicCatalogClient:
                     )
                 )
         except Exception as exc:
+            had_error = True
+            self._maybe_report_session_issue(exc)
             log.warning("Failed to fetch library albums: %s", exc)
 
         result = [f.to_dict() for f in folders]
-        return self._set_cached(cache_key, result)
+        return result if had_error else self._set_cached(cache_key, result)
 
     def search_artists(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
         """Search YouTube Music for matching artists (with browseId and thumbnail)."""
@@ -313,6 +327,7 @@ class YTMusicCatalogClient:
         yt = self.auth.create_ytmusic()
         artists: list[dict[str, Any]] = []
         seen: set[str] = set()
+        had_error = False
         try:
             raw = yt.search(query, filter="artists", limit=limit) or []
             for item in raw:
@@ -330,9 +345,10 @@ class YTMusicCatalogClient:
                     }
                 )
         except Exception as exc:
+            had_error = True
             log.warning("Artist search failed for %r: %s", query, exc)
 
-        return self._set_cached(cache_key, artists)
+        return artists if had_error else self._set_cached(cache_key, artists)
 
     def get_artist_sections(self, browse_id: str, artist_name: str = "") -> list[dict[str, Any]]:
         """Return expandable sections for a YouTube Music artist: Top Songs, full Albums, and Singles."""
@@ -521,67 +537,76 @@ class YTMusicCatalogClient:
         raw_tracks: list[dict[str, Any]] = []
         default_album = "YouTube Music"
 
-        if callback_data == "liked":
-            data = yt.get_liked_songs(limit=150) or {}
-            raw_tracks = data.get("tracks") or []
-            default_album = "Liked Music"
-        elif callback_data == "library_songs":
-            raw_tracks = yt.get_library_songs(limit=150) or []
-            default_album = "Library Songs"
-        elif callback_data == "home":
-            try:
-                sections = yt.get_home(limit=2) or []
-            except Exception as exc:
-                log.warning("Failed to fetch home feed: %s", exc)
-                sections = []
-            seen: set[str] = set()
-            for sec in sections:
-                for item in sec.get("contents") or []:
-                    vid = item.get("videoId")
-                    if vid and vid not in seen:
-                        seen.add(vid)
-                        raw_tracks.append(item)
-            default_album = "Quick Picks"
-        elif callback_data.startswith("playlist:"):
-            pl_id = callback_data.split(":", 1)[1]
-            data = yt.get_playlist(pl_id, limit=200) or {}
-            default_album = str(data.get("title") or "YouTube Music Playlist")
-            raw_tracks = data.get("tracks") or []
-        elif callback_data.startswith("album:"):
-            browse_id = callback_data.split(":", 1)[1]
-            data = yt.get_album(browse_id) or {}
-            default_album = str(data.get("title") or "YouTube Music Album")
-            album_cover = _best_thumbnail(data)
-            album_year = data.get("year")
-            for t in data.get("tracks") or []:
-                merged = dict(t)
-                if not merged.get("thumbnails") and album_cover:
-                    merged["thumbnails"] = [{"url": album_cover, "width": 544, "height": 544}]
-                if not merged.get("year") and album_year:
-                    merged["year"] = album_year
-                raw_tracks.append(merged)
-        elif callback_data.startswith("artist_top:"):
-            browse_id = callback_data.split(":", 1)[1]
-            detail = yt.get_artist(browse_id) or {}
-            default_album = f"Top Songs — {detail.get('name') or 'Artist'}"
-            raw_tracks = (detail.get("songs") or {}).get("results") or []
-        elif callback_data.startswith("search_songs:"):
-            q = callback_data.split(":", 1)[1]
-            raw_tracks = yt.search(q, filter="songs", limit=25) or []
-            default_album = f"Search: {q}"
-        elif callback_data.startswith("search_videos:"):
-            q = callback_data.split(":", 1)[1]
-            raw_tracks = yt.search(q, filter="videos", limit=20) or []
-            default_album = f"Videos: {q}"
-        else:
-            log.warning("Unknown folder callback_data: %r", callback_data)
-            return []
+        try:
+            if callback_data == "liked":
+                data = yt.get_liked_songs(limit=150) or {}
+                raw_tracks = data.get("tracks") or []
+                default_album = "Liked Music"
+            elif callback_data == "library_songs":
+                raw_tracks = yt.get_library_songs(limit=150) or []
+                default_album = "Library Songs"
+            elif callback_data == "home":
+                try:
+                    sections = yt.get_home(limit=2) or []
+                except Exception as exc:
+                    self._maybe_report_session_issue(exc)
+                    log.warning("Failed to fetch home feed: %s", exc)
+                    sections = []
+                seen: set[str] = set()
+                for sec in sections:
+                    for item in sec.get("contents") or []:
+                        vid = item.get("videoId")
+                        if vid and vid not in seen:
+                            seen.add(vid)
+                            raw_tracks.append(item)
+                default_album = "Quick Picks"
+            elif callback_data.startswith("playlist:"):
+                pl_id = callback_data.split(":", 1)[1]
+                data = yt.get_playlist(pl_id, limit=200) or {}
+                default_album = str(data.get("title") or "YouTube Music Playlist")
+                raw_tracks = data.get("tracks") or []
+            elif callback_data.startswith("album:"):
+                browse_id = callback_data.split(":", 1)[1]
+                data = yt.get_album(browse_id) or {}
+                default_album = str(data.get("title") or "YouTube Music Album")
+                album_cover = _best_thumbnail(data)
+                album_year = data.get("year")
+                for t in data.get("tracks") or []:
+                    merged = dict(t)
+                    if not merged.get("thumbnails") and album_cover:
+                        merged["thumbnails"] = [{"url": album_cover, "width": 544, "height": 544}]
+                    if not merged.get("year") and album_year:
+                        merged["year"] = album_year
+                    raw_tracks.append(merged)
+            elif callback_data.startswith("artist_top:"):
+                browse_id = callback_data.split(":", 1)[1]
+                detail = yt.get_artist(browse_id) or {}
+                default_album = f"Top Songs — {detail.get('name') or 'Artist'}"
+                raw_tracks = (detail.get("songs") or {}).get("results") or []
+            elif callback_data.startswith("search_songs:"):
+                q = callback_data.split(":", 1)[1]
+                raw_tracks = yt.search(q, filter="songs", limit=25) or []
+                default_album = f"Search: {q}"
+            elif callback_data.startswith("search_videos:"):
+                q = callback_data.split(":", 1)[1]
+                raw_tracks = yt.search(q, filter="videos", limit=20) or []
+                default_album = f"Videos: {q}"
+            else:
+                log.warning("Unknown folder callback_data: %r", callback_data)
+                return []
+        except Exception as exc:
+            self._maybe_report_session_issue(exc)
+            raise
 
         tracks: list[dict[str, Any]] = []
         for raw in raw_tracks:
             track = self._to_track(raw, default_album=default_album)
             if track is not None:
                 tracks.append(track.to_dict())
+
+        # Avoid caching empty personal-library results when offline or session expired
+        if not tracks and callback_data in ("liked", "library_songs", "home"):
+            return []
 
         return self._set_cached(cache_key, tracks)
 
@@ -614,7 +639,11 @@ class YTMusicCatalogClient:
             raise ValueError(f"Unsupported rating {rating!r}; use LIKE, DISLIKE, or INDIFFERENT.")
 
         yt = self.auth.create_ytmusic()
-        yt.rate_song(video_id, status_map[norm])
+        try:
+            yt.rate_song(video_id, status_map[norm])
+        except Exception as exc:
+            self._maybe_report_session_issue(exc)
+            raise
         # Invalidate cached Liked Music & Library Songs so changes show up immediately
         self._cache.pop("tracks:liked", None)
         self._cache.pop("tracks:library_songs", None)
@@ -633,6 +662,7 @@ class YTMusicCatalogClient:
             log.info("Reported playback history for %s (ok=%s)", video_id, ok)
             return ok
         except Exception as exc:
+            self._maybe_report_session_issue(exc)
             log.warning("Could not report playback history for %s: %s", video_id, exc)
             return False
 

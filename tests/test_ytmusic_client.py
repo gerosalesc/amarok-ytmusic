@@ -108,3 +108,49 @@ def test_catalog_root_folders_and_tracks(tmp_path: Path) -> None:
     # 4. Home feed gracefully handles timeout without raising
     home_tracks = catalog.get_tracks_for_folder("home")
     assert home_tracks == []
+
+
+def test_root_folders_and_search_artists_do_not_cache_errors(tmp_path: Path) -> None:
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    auth = AuthManager(store)
+    auth.is_authenticated = MagicMock(return_value=True)
+
+    fake_yt = MagicMock()
+    # First attempt raises exceptions; second attempt succeeds
+    fake_yt.get_library_playlists.side_effect = [
+        RuntimeError("Expired cookies"),
+        [{"playlistId": "PL_OK", "title": "Recovered Playlist", "thumbnails": []}],
+    ]
+    fake_yt.get_library_albums.side_effect = [
+        RuntimeError("Expired cookies"),
+        [{"browseId": "MPREb_OK", "title": "Recovered Album", "artists": [{"name": "Band"}], "thumbnails": []}],
+    ]
+    fake_yt.search.side_effect = [
+        RuntimeError("Transient artist search error"),
+        [{"browseId": "UC_OK", "artist": "Recovered Artist", "thumbnails": []}],
+    ]
+
+    auth.create_ytmusic = MagicMock(return_value=fake_yt)
+    catalog = YTMusicCatalogClient(auth)
+
+    first_folders = catalog.get_root_folders("")
+    assert any(f["callbackData"] == "info:auth_error" for f in first_folders)
+
+    # Not cached because playlists/albums raised: next call retries live and succeeds
+    second_folders = catalog.get_root_folders("")
+    callbacks = [f["callbackData"] for f in second_folders]
+    assert "info:auth_error" not in callbacks
+    assert "playlist:PL_OK" in callbacks
+    assert "album:MPREb_OK" in callbacks
+    assert fake_yt.get_library_playlists.call_count == 2
+
+    # Subsequent call hits cache (count stays 2)
+    catalog.get_root_folders("")
+    assert fake_yt.get_library_playlists.call_count == 2
+
+    # Artist search errors are also not cached, so immediate recovery works
+    assert catalog.search_artists("band") == []
+    recovered_artists = catalog.search_artists("band")
+    assert len(recovered_artists) == 1
+    assert recovered_artists[0]["browseId"] == "UC_OK"
+    assert fake_yt.search.call_count == 2

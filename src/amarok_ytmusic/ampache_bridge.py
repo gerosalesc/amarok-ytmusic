@@ -13,16 +13,23 @@ import logging
 import os
 import re
 import threading
+import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from .auth import AuthManager
+from .auth import AuthManager, is_session_issue_error
 from .metadata_store import MetadataStore
 from .ytmusic_client import YTMusicCatalogClient
 
 log = logging.getLogger("amarok_ytmusic.ampache")
+
+DEFAULT_SESSION_TOKEN = "ytmusic-local-session"
+_CATALOG_QUERY_ACTIONS = frozenset(
+    {"artists", "artist_albums", "albums", "album_songs", "artist_songs", "songs"}
+)
 
 ARTIST_MY_LIBRARY = 1
 ARTIST_MY_PLAYLISTS = 2
@@ -80,6 +87,17 @@ def _xml_response(root: ET.Element) -> str:
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
 
 
+def _utc_iso_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _error_response(code: int, message: str) -> str:
+    root = ET.Element("root")
+    el = ET.SubElement(root, "error", {"code": str(code)})
+    el.text = message
+    return _xml_response(root)
+
+
 class AmpacheBridge:
     """Translates Amarok's Ampache XML queries into authenticated YouTube Music catalog queries."""
 
@@ -89,11 +107,13 @@ class AmpacheBridge:
         auth_manager: AuthManager,
         state_path: Path | None = None,
         metadata_store: MetadataStore | None = None,
+        on_session_issue: Callable[[str], None] | None = None,
     ) -> None:
         self.catalog = catalog
         self.auth = auth_manager
         self.state_path = state_path
         self.metadata_store = metadata_store
+        self._on_session_issue = on_session_issue
         self._lock = threading.RLock()
 
         self._next_search_artist_id = 900001
@@ -115,6 +135,9 @@ class AmpacheBridge:
         self._next_song_id = 50000
         self._song_id_by_key: dict[tuple[int, str], int] = {}
         self._video_id_by_song_id: dict[int, str] = {}
+
+        self._session_token: str = DEFAULT_SESSION_TOKEN
+        self._catalog_updated_at: str = _utc_iso_now()
 
         self._load_state()
 
@@ -140,6 +163,10 @@ class AmpacheBridge:
             return
         try:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(raw.get("session_token"), str) and raw["session_token"].strip():
+                self._session_token = raw["session_token"].strip()
+            if isinstance(raw.get("catalog_updated_at"), str) and raw["catalog_updated_at"].strip():
+                self._catalog_updated_at = raw["catalog_updated_at"].strip()
             self._next_album_id = max(1000, int(raw.get("next_album_id", 1000)))
             self._next_song_id = max(50000, int(raw.get("next_song_id", 50000)))
             self._next_yt_artist_id = max(
@@ -189,6 +216,8 @@ class AmpacheBridge:
                 yt_artists_items = list(self._yt_artist_info_by_id.items())[-500:]
                 yt_artists_payload = {str(aid): [bid, name] for aid, (bid, name) in yt_artists_items}
                 payload = {
+                    "session_token": self._session_token,
+                    "catalog_updated_at": self._catalog_updated_at,
                     "next_album_id": self._next_album_id,
                     "next_song_id": self._next_song_id,
                     "next_yt_artist_id": self._next_yt_artist_id,
@@ -300,6 +329,21 @@ class AmpacheBridge:
             self._video_id_by_song_id[sid] = video_id
             return sid
 
+    @property
+    def session_token(self) -> str:
+        with self._lock:
+            return self._session_token
+
+    def rotate_session(self) -> str:
+        """Issue a fresh Ampache session token so stale Amarok requests trigger reauthenticate()."""
+        with self._lock:
+            self._session_token = f"ytmusic-{uuid.uuid4().hex[:12]}"
+            self._catalog_updated_at = _utc_iso_now()
+            token = self._session_token
+        self._save_state()
+        log.info("Rotated Ampache session token to trigger Amarok collection reload")
+        return token
+
     def get_video_id_for_song_id(self, song_id: int) -> str | None:
         with self._lock:
             return self._video_id_by_song_id.get(song_id)
@@ -311,9 +355,22 @@ class AmpacheBridge:
         limit: int = 0,
         item_id: int = 0,
         rating: int = -1,
+        auth_token: str = "",
     ) -> str:
         action = (action or "").strip().lower()
         filter_val = (filter_val or "").strip()
+
+        if action in _CATALOG_QUERY_ACTIONS:
+            provided = (auth_token or "").strip()
+            if provided:
+                with self._lock:
+                    current_token = self._session_token
+                if provided != current_token:
+                    log.info(
+                        "Ampache action=%s received stale auth token; returning 401 to trigger Amarok reauthenticate",
+                        action,
+                    )
+                    return _error_response(401, "Session refreshed; reauthenticating")
 
         try:
             if action == "ping":
@@ -374,12 +431,15 @@ class AmpacheBridge:
         return _xml_response(root)
 
     def _handle_handshake(self) -> str:
+        with self._lock:
+            token = self._session_token
+            updated = self._catalog_updated_at
         root = ET.Element("root")
-        ET.SubElement(root, "auth").text = "ytmusic-local-session"
+        ET.SubElement(root, "auth").text = token
         ET.SubElement(root, "api").text = "350001"
-        ET.SubElement(root, "update").text = "2026-11-19T00:00:00Z"
-        ET.SubElement(root, "add").text = "2026-11-19T00:00:00Z"
-        ET.SubElement(root, "clean").text = "2026-11-19T00:00:00Z"
+        ET.SubElement(root, "update").text = updated
+        ET.SubElement(root, "add").text = updated
+        ET.SubElement(root, "clean").text = updated
         return _xml_response(root)
 
     def _append_artist(self, root: ET.Element, artist_id: int, name: str) -> None:
@@ -737,20 +797,27 @@ class AmpacheBridge:
         try:
             tracks = self.catalog.get_tracks_for_folder(cb)
         except Exception as exc:
+            if self._on_session_issue and self.auth.is_authenticated() and is_session_issue_error(exc):
+                self._on_session_issue(str(exc))
             log.warning("Online track fetch failed for %s (offline?): %s", cb, exc)
             tracks = []
-            if self.metadata_store:
-                if cb == "liked":
-                    tracks = [
-                        self._cached_track_to_dict(ct, include_artist=True)
-                        for ct in self.metadata_store.list_offline_tracks(liked_only=True, limit=limit or 500)
-                    ]
-                elif cb.startswith("search_songs:"):
-                    q = cb.split(":", 1)[1]
-                    tracks = [
-                        self._cached_track_to_dict(ct, include_artist=True)
-                        for ct in self.metadata_store.list_tracks(limit=limit or 100, query=q, offline_only=True)
-                    ]
+        if not tracks and self.metadata_store:
+            if cb == "liked":
+                tracks = [
+                    self._cached_track_to_dict(ct, include_artist=True)
+                    for ct in self.metadata_store.list_offline_tracks(liked_only=True, limit=limit or 500)
+                ]
+            elif cb in ("library_songs", "home"):
+                tracks = [
+                    self._cached_track_to_dict(ct, include_artist=True)
+                    for ct in self.metadata_store.list_offline_tracks(liked_only=False, limit=limit or 500)
+                ]
+            elif cb.startswith("search_songs:"):
+                q = cb.split(":", 1)[1]
+                tracks = [
+                    self._cached_track_to_dict(ct, include_artist=True)
+                    for ct in self.metadata_store.list_tracks(limit=limit or 100, query=q, offline_only=True)
+                ]
         if limit > 0:
             tracks = tracks[:limit]
         return tracks
