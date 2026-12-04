@@ -1,6 +1,6 @@
 [project]
 name = "amarok-ytmusic"
-version = "0.2.1"
+version = "0.2.2"
 description = "YouTube Music streaming, offline cache & web-auth integration bridge for Amarok 3.3+ (KDE)"
 readme = "README.md"
 license = "GPL-3.0-or-later"

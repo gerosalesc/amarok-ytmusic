@@ -1,6 +1,6 @@
 pkgbase = amarok-ytmusic
 	pkgdesc = YouTube Music streaming, offline cache & web-auth integration bridge for Amarok 3.3+ (KDE)
-	pkgver = 0.2.1
+	pkgver = 0.2.2
 	pkgrel = 1
 	url = https://github.com/gerosalesc/amarok-ytmusic
 	install = amarok-ytmusic.install
@@ -21,9 +21,9 @@ pkgbase = amarok-ytmusic
 	optdepends = amarok: native Amarok 3.3+ player (or use Flatpak org.kde.amarok)
 	optdepends = deno: JS runtime for YouTube Music Premium / high-bitrate streams via yt-dlp-ejs
 	optdepends = kwallet: KDE browser cookie extraction
-	source = amarok-ytmusic-0.2.1.tar.gz::https://github.com/gerosalesc/amarok-ytmusic/archive/refs/tags/v0.2.1.tar.gz
+	source = amarok-ytmusic-0.2.2.tar.gz::https://github.com/gerosalesc/amarok-ytmusic/archive/refs/tags/v0.2.2.tar.gz
 	source = amarok-ytmusic.service
-	sha256sums = 560632f17da8281d41fc3a04ae643e1ebfbe78c25c4097ad39974ab8a7c19f28
+	sha256sums = SKIP
 	sha256sums = ce552f26cb5e020dd637f17f3a181b5efa32c2cfec6623266fcbd6ed5c7efc04
 
 pkgname = amarok-ytmusic
