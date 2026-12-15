@@ -787,3 +787,910 @@ def test_session_issue_callback_status_now_playing_clear_and_open_ui(tmp_path: P
     assert "parent: applet" in qml_text
     assert "applet.appletHeader" in qml_text
     assert "ToolButton" in qml_text
+
+
+async def test_stream_proxy_holds_gapless_eof_tail_until_mpris_enters_track(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+    import amarok_ytmusic.server as server_mod
+    from amarok_ytmusic.mpris_monitor import NowPlayingState
+
+    monkeypatch.setattr(server_mod, "GAPLESS_MIN_HOLD_FILE_BYTES", 1024)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_HOLD_BYTES", 256)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_DRIP_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_SETTLE_SECONDS", 0.02)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_MAX_HOLD_SECONDS", 5.0)
+    monkeypatch.setattr(server_mod, "UPSTREAM_PACED_BYTES_PER_SEC", 0)
+    monkeypatch.setattr(server_mod, "UPSTREAM_RANGE_CHUNK", 1024)
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    settings = store.load()
+    settings.auto_import_metadata = False
+    settings.auto_import_collection = False
+    store.save(settings)
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    fake_audio = bytes(i % 251 for i in range(4096))
+
+    async def fake_resolve(video_id: str, force_refresh: bool = False) -> ResolvedStream:
+        return ResolvedStream(
+            video_id=video_id,
+            url="https://mock-googlevideo.local/gapless.webm",
+            content_type="audio/webm",
+            content_length=len(fake_audio),
+            expires_at=9999999999.0,
+        )
+
+    app.state.resolver.resolve = AsyncMock(side_effect=fake_resolve)
+    app.state.mpris.state = NowPlayingState(
+        amarok_running=True,
+        playback_status="Playing",
+        video_id="PrevTrack01",
+        position_sec=145.0,
+    )
+
+    orig_send = httpx.AsyncClient.send
+
+    async def mock_send(self: httpx.AsyncClient, request: httpx.Request, **kwargs) -> httpx.Response:
+        if request.url.host == "test":
+            return await orig_send(self, request, **kwargs)
+        rng = request.headers.get("range", "")
+        start_s, end_s = rng.replace("bytes=", "").split("-")
+        start, end = int(start_s), int(end_s)
+        chunk = fake_audio[start : end + 1]
+        return httpx.Response(
+            206,
+            content=chunk,
+            headers={
+                "Content-Type": "audio/webm",
+                "Content-Range": f"bytes {start}-{end}/{len(fake_audio)}",
+                "Content-Length": str(len(chunk)),
+            },
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", mock_send)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Non-Amarok client is NEVER held
+            t0 = time.monotonic()
+            r_curl = await client.get("/stream/NextTrack02", headers={"User-Agent": "curl/8.0"})
+            assert r_curl.status_code == 200
+            assert r_curl.content == fake_audio
+            assert (time.monotonic() - t0) < 0.2
+
+            # 2. Mid-track Range seek from Amarok is NEVER held
+            t0 = time.monotonic()
+            r_seek = await client.get(
+                "/stream/NextTrack02",
+                headers={"User-Agent": "Amarok/3.3.3", "Range": "bytes=1024-"},
+            )
+            assert r_seek.status_code == 206
+            assert r_seek.content == fake_audio[1024:]
+            assert (time.monotonic() - t0) < 0.2
+
+            # 3. Full gapless pre-fetch from Amarok holds final bytes until MPRIS enters NextTrack02.
+            # Invoke the ASGI app directly so we observe incremental http.response.body frames
+            # (httpx.ASGITransport buffers the full response before returning).
+            async def flip_mpris_later() -> None:
+                await asyncio.sleep(0.18)
+                app.state.mpris.state = NowPlayingState(
+                    amarok_running=True,
+                    playback_status="Playing",
+                    video_id="NextTrack02",
+                    position_sec=0.2,
+                )
+
+            flip_task = asyncio.create_task(flip_mpris_later())
+            t0 = time.monotonic()
+            received = bytearray()
+            body_arrived_at = 0.0
+            eof_at = 0.0
+            status_code = 0
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/stream/NextTrack02",
+                "raw_path": b"/stream/NextTrack02",
+                "query_string": b"",
+                "headers": [(b"user-agent", b"Amarok/3.3.3")],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 18732),
+            }
+
+            async def receive() -> dict:
+                await asyncio.sleep(3600)
+                return {"type": "http.disconnect"}
+
+            async def send(message: dict) -> None:
+                nonlocal body_arrived_at, eof_at, status_code
+                if message["type"] == "http.response.start":
+                    status_code = message["status"]
+                elif message["type"] == "http.response.body":
+                    chunk = message.get("body", b"")
+                    if chunk:
+                        received.extend(chunk)
+                    now_rel = time.monotonic() - t0
+                    if body_arrived_at == 0.0 and len(received) >= (len(fake_audio) - 256):
+                        body_arrived_at = now_rel
+                    if not message.get("more_body", False):
+                        eof_at = now_rel
+
+            await app(scope, receive, send)
+            await flip_task
+
+            assert status_code == 200
+            assert bytes(received) == fake_audio
+            assert body_arrived_at < 0.12  # Main body delivered immediately
+            assert eof_at >= 0.18  # EOF withheld until MPRIS transitioned to NextTrack02
+
+
+async def test_stream_proxy_paces_post_burst_upstream_chunks_for_amarok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    import amarok_ytmusic.server as server_mod
+    from amarok_ytmusic.mpris_monitor import NowPlayingState
+
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_HOLD_BYTES", 0)
+    monkeypatch.setattr(server_mod, "CHUNK_SIZE", 1024)
+    monkeypatch.setattr(server_mod, "UPSTREAM_RANGE_CHUNK", 2048)
+    monkeypatch.setattr(server_mod, "UPSTREAM_INITIAL_BURST_BYTES", 2048)
+    monkeypatch.setattr(server_mod, "UPSTREAM_PACED_BYTES_PER_SEC", 16384)
+    monkeypatch.setattr(server_mod, "UPSTREAM_PACED_MIN_BYTES_PER_SEC", 8192)
+    monkeypatch.setattr(server_mod, "UPSTREAM_PACED_MAX_BYTES_PER_SEC", 32768)
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    settings = store.load()
+    settings.auto_import_metadata = False
+    settings.auto_import_collection = False
+    store.save(settings)
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+    app.state.mpris.state = NowPlayingState(amarok_running=True, playback_status="Playing", video_id="Prev01")
+
+    fake_audio = bytes((i * 7) % 256 for i in range(6144))  # 2048 burst + 4096 paced @ 16384 B/s ≈ 0.25s
+
+    async def fake_resolve(video_id: str, force_refresh: bool = False) -> ResolvedStream:
+        return ResolvedStream(
+            video_id=video_id,
+            url="https://mock-googlevideo.local/paced.webm",
+            content_type="audio/webm",
+            content_length=len(fake_audio),
+            expires_at=9999999999.0,
+        )
+
+    app.state.resolver.resolve = AsyncMock(side_effect=fake_resolve)
+    orig_send = httpx.AsyncClient.send
+
+    async def mock_send(self: httpx.AsyncClient, request: httpx.Request, **kwargs) -> httpx.Response:
+        if request.url.host == "test":
+            return await orig_send(self, request, **kwargs)
+        rng = request.headers.get("range", "")
+        start_s, end_s = rng.replace("bytes=", "").split("-")
+        start, end = int(start_s), int(end_s)
+        chunk = fake_audio[start : end + 1]
+        return httpx.Response(
+            206,
+            content=chunk,
+            headers={
+                "Content-Type": "audio/webm",
+                "Content-Range": f"bytes {start}-{end}/{len(fake_audio)}",
+                "Content-Length": str(len(chunk)),
+            },
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", mock_send)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            t0 = time.monotonic()
+            r_amarok = await client.get("/stream/PacedVid01", headers={"User-Agent": "Amarok/3.3.3"})
+            amarok_elapsed = time.monotonic() - t0
+            assert r_amarok.status_code == 200
+            assert r_amarok.content == fake_audio
+            assert amarok_elapsed >= 0.18
+
+            # Range seek bypasses pacing completely
+            t0 = time.monotonic()
+            r_seek = await client.get(
+                "/stream/PacedVid01",
+                headers={"User-Agent": "Amarok/3.3.3", "Range": "bytes=1024-"},
+            )
+            seek_elapsed = time.monotonic() - t0
+            assert r_seek.status_code == 206
+            assert r_seek.content == fake_audio[1024:]
+            assert seek_elapsed < 0.12
+
+
+async def test_stream_local_cache_holds_gapless_eof_tail_for_faststart_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import struct
+    import time
+    import amarok_ytmusic.server as server_mod
+    from amarok_ytmusic.metadata_store import CachedTrack
+    from amarok_ytmusic.mpris_monitor import NowPlayingState
+
+    monkeypatch.setattr(server_mod, "GAPLESS_MIN_HOLD_FILE_BYTES", 1024)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_HOLD_BYTES", 256)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_DRIP_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_SETTLE_SECONDS", 0.02)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_MAX_HOLD_SECONDS", 5.0)
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    cache_dir = tmp_path / "offline_cache"
+    settings = store.load()
+    settings.collection_dir = str(cache_dir)
+    store.save(settings)
+
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    # Faststart M4A (ftyp -> moov -> mdat): safe to hold tail
+    faststart_path = _make_synthetic_m4a(
+        cache_dir / "Artist" / "Album" / "Faststart.m4a", "FastVid001", "Faststart"
+    )
+    app.state.metadata_store.upsert_metadata(
+        CachedTrack(video_id="FastVid001", title="Faststart", local_file_path=str(faststart_path))
+    )
+
+    # Non-faststart MP4 (ftyp -> mdat -> moov at very end): must NOT hold tail
+    def box(btype: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I4s", 8 + len(payload), btype) + payload
+
+    non_faststart_path = cache_dir / "Artist" / "Album" / "NonFaststart.m4a"
+    non_faststart_bytes = (
+        box(b"ftyp", b"M4A \x00\x00\x00\x00M4A isommp42")
+        + box(b"mdat", b"\x00" * 2048)
+        + box(b"moov", b"\x00" * 128)
+    )
+    non_faststart_path.write_bytes(non_faststart_bytes)
+    app.state.metadata_store.upsert_metadata(
+        CachedTrack(video_id="SlowMoov01", title="NonFaststart", local_file_path=str(non_faststart_path))
+    )
+
+    app.state.mpris.state = NowPlayingState(
+        amarok_running=True, playback_status="Playing", video_id="OtherTrack1", position_sec=90.0
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Non-faststart MP4 is never held (moov lives in the tail!)
+            t0 = time.monotonic()
+            r_nonfast = await client.get("/stream/SlowMoov01", headers={"User-Agent": "Amarok/3.3.3"})
+            assert r_nonfast.status_code == 200
+            assert r_nonfast.content == non_faststart_bytes
+            assert (time.monotonic() - t0) < 0.12
+
+            # Faststart M4A holds final tail until MPRIS enters FastVid001, preserving MP4 tag masking
+            async def enter_fast() -> None:
+                await asyncio.sleep(0.18)
+                app.state.mpris.state = NowPlayingState(
+                    amarok_running=True, playback_status="Playing", video_id="FastVid001", position_sec=0.1
+                )
+
+            task = asyncio.create_task(enter_fast())
+            t0 = time.monotonic()
+            r_fast = await client.get("/stream/FastVid001", headers={"User-Agent": "Amarok/3.3.3"})
+            elapsed = time.monotonic() - t0
+            await task
+
+            assert r_fast.status_code == 200
+            assert len(r_fast.content) == faststart_path.stat().st_size
+            assert elapsed >= 0.18
+
+
+async def test_stream_gapless_tail_hold_supports_repeat_track_and_stop_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+    import amarok_ytmusic.server as server_mod
+    from amarok_ytmusic.metadata_store import CachedTrack
+    from amarok_ytmusic.mpris_monitor import NowPlayingState
+
+    monkeypatch.setattr(server_mod, "GAPLESS_MIN_HOLD_FILE_BYTES", 1024)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_HOLD_BYTES", 256)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_DRIP_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_SETTLE_SECONDS", 0.02)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_MAX_HOLD_SECONDS", 5.0)
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    cache_dir = tmp_path / "offline_cache"
+    settings = store.load()
+    settings.collection_dir = str(cache_dir)
+    store.save(settings)
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    m4a_path = _make_synthetic_m4a(cache_dir / "Artist" / "Album" / "Repeat.m4a", "RepVid0001", "Repeat")
+    app.state.metadata_store.upsert_metadata(
+        CachedTrack(video_id="RepVid0001", title="Repeat", local_file_path=str(m4a_path))
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Repeat-track: same video_id near end (pos=172s) holds until position wraps back near 0s
+            app.state.mpris.state = NowPlayingState(
+                amarok_running=True, playback_status="Playing", video_id="RepVid0001", position_sec=172.0
+            )
+
+            async def wrap_position() -> None:
+                await asyncio.sleep(0.18)
+                app.state.mpris.state = NowPlayingState(
+                    amarok_running=True, playback_status="Playing", video_id="RepVid0001", position_sec=0.3
+                )
+
+            t_wrap = asyncio.create_task(wrap_position())
+            t0 = time.monotonic()
+            r_rep = await client.get("/stream/RepVid0001", headers={"User-Agent": "Amarok/3.3.3"})
+            elapsed_rep = time.monotonic() - t0
+            await t_wrap
+            assert r_rep.status_code == 200
+            assert len(r_rep.content) == m4a_path.stat().st_size
+            assert elapsed_rep >= 0.18
+
+            # Stopped releases immediately without waiting for timeout
+            app.state.mpris.state = NowPlayingState(
+                amarok_running=True, playback_status="Playing", video_id="OtherVid99", position_sec=50.0
+            )
+
+            async def stop_playback() -> None:
+                await asyncio.sleep(0.12)
+                app.state.mpris.state = NowPlayingState(
+                    amarok_running=True, playback_status="Stopped", video_id="", position_sec=0.0
+                )
+
+            t_stop = asyncio.create_task(stop_playback())
+            t0 = time.monotonic()
+            r_stop = await client.get("/stream/RepVid0001", headers={"User-Agent": "Amarok/3.3.3"})
+            elapsed_stop = time.monotonic() - t0
+            await t_stop
+            assert r_stop.status_code == 200
+            assert len(r_stop.content) == m4a_path.stat().st_size
+            assert 0.10 <= elapsed_stop < 1.0
+
+
+async def test_stream_gapless_auto_nudges_cb_buffering_pause_freeze_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+    import amarok_ytmusic.server as server_mod
+    from amarok_ytmusic.metadata_store import CachedTrack
+    from amarok_ytmusic.mpris_monitor import NowPlayingState
+
+    monkeypatch.setattr(server_mod, "GAPLESS_MIN_HOLD_FILE_BYTES", 1024)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_HOLD_BYTES", 256)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_DRIP_INTERVAL_SECONDS", 0.03)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_KEEPALIVE_INTERVAL_SECONDS", 0.5)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_SETTLE_SECONDS", 0.01)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_MAX_HOLD_SECONDS", 5.0)
+    monkeypatch.setattr(server_mod, "GAPLESS_FREEZE_NUDGE_DELAY_SECONDS", 0.08)
+    monkeypatch.setattr(server_mod, "GAPLESS_FREEZE_END_WINDOW_SECONDS", 20.0)
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    cache_dir = tmp_path / "offline_cache"
+    settings = store.load()
+    settings.collection_dir = str(cache_dir)
+    store.save(settings)
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    m4a_path = _make_synthetic_m4a(
+        cache_dir / "Artist" / "Album" / "NextTrack02.m4a", "NextTrack02", "NextTrack02"
+    )
+    app.state.metadata_store.upsert_metadata(
+        CachedTrack(video_id="NextTrack02", title="NextTrack02", local_file_path=str(m4a_path))
+    )
+    app.state.mpris.state = NowPlayingState(
+        amarok_running=True,
+        playback_status="Playing",
+        video_id="PrevTrack01",
+        position_sec=195.0,
+        duration_sec=200.0,
+        can_go_next=True,
+    )
+
+    loop = asyncio.get_running_loop()
+
+    def fake_control(cmd: str) -> bool:
+        if cmd == "Next":
+            def _advance() -> None:
+                app.state.mpris.state = NowPlayingState(
+                    amarok_running=True,
+                    playback_status="Playing",
+                    video_id="NextTrack02",
+                    position_sec=0.2,
+                    duration_sec=180.0,
+                )
+
+            loop.call_later(0.05, _advance)
+        return True
+
+    app.state.mpris.control_sync = MagicMock(side_effect=fake_control)
+
+    async def freeze_soon() -> None:
+        await asyncio.sleep(0.05)
+        app.state.mpris.state = NowPlayingState(
+            amarok_running=True,
+            playback_status="Paused",
+            video_id="PrevTrack01",
+            position_sec=198.0,
+            duration_sec=200.0,
+            can_go_next=True,
+        )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            freeze_task = asyncio.create_task(freeze_soon())
+            t0 = time.monotonic()
+            resp = await client.get("/stream/NextTrack02", headers={"User-Agent": "Amarok/3.3.3"})
+            elapsed = time.monotonic() - t0
+            await freeze_task
+
+            assert resp.status_code == 200
+            assert len(resp.content) == m4a_path.stat().st_size
+            assert elapsed < 2.0
+            app.state.mpris.control_sync.assert_called_once_with("Next")
+            assert not app.state.mpris.is_gapless_poisoned("NextTrack02")
+
+
+async def test_stream_gapless_respects_manual_pause_and_marks_poisoned_on_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import amarok_ytmusic.server as server_mod
+    from amarok_ytmusic.metadata_store import CachedTrack
+    from amarok_ytmusic.mpris_monitor import NowPlayingState
+
+    monkeypatch.setattr(server_mod, "GAPLESS_MIN_HOLD_FILE_BYTES", 1024)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_HOLD_BYTES", 256)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_DRIP_INTERVAL_SECONDS", 0.03)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_KEEPALIVE_INTERVAL_SECONDS", 0.5)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_SETTLE_SECONDS", 0.01)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_MAX_HOLD_SECONDS", 0.20)
+    monkeypatch.setattr(server_mod, "GAPLESS_PAUSED_MAX_HOLD_SECONDS", 0.25)
+    monkeypatch.setattr(server_mod, "GAPLESS_FREEZE_NUDGE_DELAY_SECONDS", 0.05)
+    monkeypatch.setattr(server_mod, "GAPLESS_FREEZE_END_WINDOW_SECONDS", 20.0)
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    cache_dir = tmp_path / "offline_cache"
+    settings = store.load()
+    settings.collection_dir = str(cache_dir)
+    store.save(settings)
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    for vid in ("NextTrack02", "NextTrack03"):
+        p = _make_synthetic_m4a(cache_dir / "Artist" / "Album" / f"{vid}.m4a", vid, vid)
+        app.state.metadata_store.upsert_metadata(
+            CachedTrack(video_id=vid, title=vid, local_file_path=str(p))
+        )
+
+    app.state.mpris.control_sync = MagicMock(return_value=True)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Explicit manual Pause via control endpoint -> never auto-resumes; marks poisoned on timeout
+            app.state.mpris.state = NowPlayingState(
+                amarok_running=True,
+                playback_status="Playing",
+                video_id="PrevTrack01",
+                position_sec=195.0,
+                duration_sec=200.0,
+            )
+            app.state.mpris.note_manual_control("Pause")
+
+            async def pause_prev() -> None:
+                await asyncio.sleep(0.03)
+                app.state.mpris.state = NowPlayingState(
+                    amarok_running=True,
+                    playback_status="Paused",
+                    video_id="PrevTrack01",
+                    position_sec=198.0,
+                    duration_sec=200.0,
+                    can_go_next=True,
+                )
+
+            t_pause = asyncio.create_task(pause_prev())
+            r1 = await client.get("/stream/NextTrack02", headers={"User-Agent": "Amarok/3.3.3"})
+            await t_pause
+            assert r1.status_code == 200
+            app.state.mpris.control_sync.assert_not_called()
+            assert app.state.mpris.is_gapless_poisoned("NextTrack02")
+
+            # 2. Without manual Pause, sends Next nudge at most ONCE even if Amarok stays Paused
+            app.state.mpris._last_user_pause_at = 0.0
+            app.state.mpris.state = NowPlayingState(
+                amarok_running=True,
+                playback_status="Playing",
+                video_id="PrevTrack01",
+                position_sec=195.0,
+                duration_sec=200.0,
+                can_go_next=True,
+            )
+            t_pause2 = asyncio.create_task(pause_prev())
+            r2 = await client.get("/stream/NextTrack03", headers={"User-Agent": "Amarok/3.3.3"})
+            await t_pause2
+            assert r2.status_code == 200
+            app.state.mpris.control_sync.assert_called_once_with("Next")
+            assert app.state.mpris.is_gapless_poisoned("NextTrack03")
+
+
+async def test_stream_gapless_releases_immediately_on_third_track_and_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+    import amarok_ytmusic.server as server_mod
+    from amarok_ytmusic.metadata_store import CachedTrack
+    from amarok_ytmusic.mpris_monitor import NowPlayingState
+
+    monkeypatch.setattr(server_mod, "GAPLESS_MIN_HOLD_FILE_BYTES", 1024)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_HOLD_BYTES", 256)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_DRIP_INTERVAL_SECONDS", 0.03)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_KEEPALIVE_INTERVAL_SECONDS", 0.5)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_SETTLE_SECONDS", 0.01)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_MAX_HOLD_SECONDS", 10.0)
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    cache_dir = tmp_path / "offline_cache"
+    settings = store.load()
+    settings.collection_dir = str(cache_dir)
+    store.save(settings)
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    m4a_path = _make_synthetic_m4a(
+        cache_dir / "Artist" / "Album" / "NextTrack02.m4a", "NextTrack02", "NextTrack02"
+    )
+    app.state.metadata_store.upsert_metadata(
+        CachedTrack(video_id="NextTrack02", title="NextTrack02", local_file_path=str(m4a_path))
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Switching to a third track releases immediately without poisoning
+            app.state.mpris.state = NowPlayingState(
+                amarok_running=True,
+                playback_status="Playing",
+                video_id="PrevTrack01",
+                position_sec=190.0,
+                duration_sec=200.0,
+            )
+
+            async def switch_to_third() -> None:
+                await asyncio.sleep(0.08)
+                app.state.mpris.state = NowPlayingState(
+                    amarok_running=True,
+                    playback_status="Playing",
+                    video_id="ThirdTrack03",
+                    position_sec=1.0,
+                    duration_sec=180.0,
+                )
+
+            t_third = asyncio.create_task(switch_to_third())
+            t0 = time.monotonic()
+            r_third = await client.get("/stream/NextTrack02", headers={"User-Agent": "Amarok/3.3.3"})
+            elapsed_third = time.monotonic() - t0
+            await t_third
+            assert r_third.status_code == 200
+            assert len(r_third.content) == m4a_path.stat().st_size
+            assert elapsed_third < 1.0
+            assert not app.state.mpris.is_gapless_poisoned("NextTrack02")
+
+            # 2. Server shutdown_event releases an active tail hold immediately
+            app.state.mpris.state = NowPlayingState(
+                amarok_running=True,
+                playback_status="Playing",
+                video_id="PrevTrack01",
+                position_sec=190.0,
+                duration_sec=200.0,
+            )
+
+            async def trigger_shutdown() -> None:
+                await asyncio.sleep(0.08)
+                app.state.shutdown_event.set()
+
+            t_shut = asyncio.create_task(trigger_shutdown())
+            t0 = time.monotonic()
+            r_shut = await client.get("/stream/NextTrack02", headers={"User-Agent": "Amarok/3.3.3"})
+            elapsed_shut = time.monotonic() - t0
+            await t_shut
+            assert r_shut.status_code == 200
+            assert len(r_shut.content) == m4a_path.stat().st_size
+            assert elapsed_shut < 1.0
+            assert not app.state.mpris.is_gapless_poisoned("NextTrack02")
+
+
+async def test_stream_gapless_decoupled_keepalive_drips_without_exhausting_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+    import amarok_ytmusic.server as server_mod
+    from amarok_ytmusic.metadata_store import CachedTrack
+    from amarok_ytmusic.mpris_monitor import NowPlayingState
+
+    monkeypatch.setattr(server_mod, "GAPLESS_MIN_HOLD_FILE_BYTES", 1024)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_HOLD_BYTES", 256)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_DRIP_INTERVAL_SECONDS", 0.02)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_KEEPALIVE_INTERVAL_SECONDS", 0.06)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_KEEPALIVE_BYTES", 8)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_SETTLE_SECONDS", 0.01)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_MAX_HOLD_SECONDS", 5.0)
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    cache_dir = tmp_path / "offline_cache"
+    settings = store.load()
+    settings.collection_dir = str(cache_dir)
+    store.save(settings)
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    m4a_path = _make_synthetic_m4a(
+        cache_dir / "Artist" / "Album" / "DripTrack02.m4a", "DripTrack02", "DripTrack02"
+    )
+    app.state.metadata_store.upsert_metadata(
+        CachedTrack(video_id="DripTrack02", title="DripTrack02", local_file_path=str(m4a_path))
+    )
+    app.state.mpris.state = NowPlayingState(
+        amarok_running=True,
+        playback_status="Playing",
+        video_id="PrevTrack01",
+        position_sec=190.0,
+        duration_sec=200.0,
+    )
+
+    async def enter_later() -> None:
+        await asyncio.sleep(0.24)
+        app.state.mpris.state = NowPlayingState(
+            amarok_running=True,
+            playback_status="Playing",
+            video_id="DripTrack02",
+            position_sec=0.1,
+            duration_sec=180.0,
+        )
+
+    async with app.router.lifespan_context(app):
+        enter_task = asyncio.create_task(enter_later())
+        received = bytearray()
+        keepalive_chunks: list[int] = []
+        status_code = 0
+        t0 = time.monotonic()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/stream/DripTrack02",
+            "raw_path": b"/stream/DripTrack02",
+            "query_string": b"",
+            "headers": [(b"user-agent", b"Amarok/3.3.3")],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 18732),
+        }
+
+        async def receive() -> dict:
+            await asyncio.sleep(3600)
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            elif message["type"] == "http.response.body":
+                chunk = message.get("body", b"")
+                if chunk:
+                    received.extend(chunk)
+                    if len(chunk) == 8:
+                        keepalive_chunks.append(len(chunk))
+
+        await app(scope, receive, send)
+        elapsed = time.monotonic() - t0
+        await enter_task
+
+        assert status_code == 200
+        assert elapsed >= 0.24
+        assert len(keepalive_chunks) >= 2
+        assert len(received) == m4a_path.stat().st_size
+
+
+async def test_silent_skip_wav_holds_tail_when_amarok_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+    import amarok_ytmusic.server as server_mod
+    from amarok_ytmusic.mpris_monitor import NowPlayingState
+    from amarok_ytmusic.stream_resolver import StreamResolutionError
+
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_DRIP_INTERVAL_SECONDS", 0.03)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_KEEPALIVE_INTERVAL_SECONDS", 0.5)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_SETTLE_SECONDS", 0.02)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_MAX_HOLD_SECONDS", 5.0)
+    monkeypatch.setattr(server_mod, "SILENT_SKIP_DIRECT_HOLD_SECONDS", 0.16)
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    settings = store.load()
+    settings.auto_import_metadata = False
+    settings.auto_import_collection = False
+    store.save(settings)
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+    app.state.resolver.resolve = AsyncMock(side_effect=StreamResolutionError("Region blocked"))
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Pre-fetched unavailable track holds final bytes until MPRIS enters it
+            app.state.mpris.state = NowPlayingState(
+                amarok_running=True,
+                playback_status="Playing",
+                video_id="PrevTrack01",
+                position_sec=190.0,
+                duration_sec=200.0,
+            )
+
+            async def enter_unavail() -> None:
+                await asyncio.sleep(0.15)
+                app.state.mpris.state = NowPlayingState(
+                    amarok_running=True,
+                    playback_status="Playing",
+                    video_id="Unavail0001",
+                    position_sec=0.1,
+                    duration_sec=0.7,
+                )
+
+            t_enter = asyncio.create_task(enter_unavail())
+            t0 = time.monotonic()
+            r_pre = await client.get("/stream/Unavail0001", headers={"User-Agent": "Amarok/3.3.3"})
+            elapsed_pre = time.monotonic() - t0
+            await t_enter
+
+            assert r_pre.status_code == 200
+            assert r_pre.headers["content-type"] == "audio/wav"
+            assert r_pre.content[:4] == b"RIFF"
+            assert len(r_pre.content) >= 8044  # >= 500ms at 8kHz 16-bit mono
+            assert elapsed_pre >= 0.15
+
+            # 2. Direct play (non-prefetched) while Amarok is running holds SILENT_SKIP_DIRECT_HOLD_SECONDS
+            app.state.mpris.state = NowPlayingState(
+                amarok_running=True,
+                playback_status="Stopped",
+                video_id="",
+                position_sec=0.0,
+            )
+            t0 = time.monotonic()
+            r_dir = await client.get("/stream/Unavail0002", headers={"User-Agent": "Amarok/3.3.3"})
+            elapsed_dir = time.monotonic() - t0
+            assert r_dir.status_code == 200
+            assert r_dir.headers["content-type"] == "audio/wav"
+            assert len(r_dir.content) == len(server_mod.SILENT_SKIP_WAV)
+            assert elapsed_dir >= 0.14
+
+            # 3. Partial Range request returns 206 immediately
+            t0 = time.monotonic()
+            r_rng = await client.get(
+                "/stream/Unavail0002",
+                headers={"User-Agent": "Amarok/3.3.3", "Range": "bytes=0-11"},
+            )
+            assert r_rng.status_code == 206
+            assert (time.monotonic() - t0) < 0.08
+
+
+async def test_stream_gapless_ignores_brief_normal_about_to_finish_pause_and_skips_http_play_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import amarok_ytmusic.server as server_mod
+    from amarok_ytmusic.metadata_store import CachedTrack
+    from amarok_ytmusic.mpris_monitor import NowPlayingState
+
+    monkeypatch.setattr(server_mod, "GAPLESS_MIN_HOLD_FILE_BYTES", 1024)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_HOLD_BYTES", 256)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_DRIP_INTERVAL_SECONDS", 0.03)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_KEEPALIVE_INTERVAL_SECONDS", 0.5)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_SETTLE_SECONDS", 0.01)
+    monkeypatch.setattr(server_mod, "GAPLESS_TAIL_MAX_HOLD_SECONDS", 0.30)
+    monkeypatch.setattr(server_mod, "GAPLESS_FREEZE_NUDGE_DELAY_SECONDS", 0.18)
+    monkeypatch.setattr(server_mod, "GAPLESS_FREEZE_END_WINDOW_SECONDS", 10.0)
+
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    cache_dir = tmp_path / "offline_cache"
+    settings = store.load()
+    settings.collection_dir = str(cache_dir)
+    store.save(settings)
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+
+    m4a_path = _make_synthetic_m4a(
+        cache_dir / "Artist" / "Album" / "NextTrack02.m4a", "NextTrack02", "NextTrack02"
+    )
+    app.state.metadata_store.upsert_metadata(
+        CachedTrack(video_id="NextTrack02", title="NextTrack02", local_file_path=str(m4a_path))
+    )
+    app.state.mpris.control_sync = MagicMock(return_value=True)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Brief normal pause (< GAPLESS_FREEZE_NUDGE_DELAY_SECONDS) followed by clean transition -> NO nudge
+            app.state.mpris.state = NowPlayingState(
+                amarok_running=True,
+                playback_status="Playing",
+                video_id="PrevTrack01",
+                url="http://127.0.0.1:18732/stream/PrevTrack01",
+                position_sec=193.0,
+                duration_sec=200.0,
+                can_go_next=True,
+            )
+
+            async def brief_pause_then_advance() -> None:
+                await asyncio.sleep(0.04)
+                app.state.mpris.state = NowPlayingState(
+                    amarok_running=True,
+                    playback_status="Paused",
+                    video_id="PrevTrack01",
+                    url="http://127.0.0.1:18732/stream/PrevTrack01",
+                    position_sec=197.0,
+                    duration_sec=200.0,
+                    can_go_next=True,
+                )
+                await asyncio.sleep(0.08)
+                app.state.mpris.state = NowPlayingState(
+                    amarok_running=True,
+                    playback_status="Playing",
+                    video_id="NextTrack02",
+                    url="http://127.0.0.1:18732/stream/NextTrack02",
+                    position_sec=0.1,
+                    duration_sec=180.0,
+                    can_go_next=True,
+                )
+
+            t_brief = asyncio.create_task(brief_pause_then_advance())
+            r1 = await client.get("/stream/NextTrack02", headers={"User-Agent": "Amarok/3.3.3"})
+            await t_brief
+            assert r1.status_code == 200
+            assert len(r1.content) == m4a_path.stat().st_size
+            app.state.mpris.control_sync.assert_not_called()
+
+            # 2. HTTP stream with can_go_next=False -> never falls back to Play (would restart stream)
+            monkeypatch.setattr(server_mod, "GAPLESS_FREEZE_NUDGE_DELAY_SECONDS", 0.06)
+            app.state.mpris.state = NowPlayingState(
+                amarok_running=True,
+                playback_status="Playing",
+                video_id="PrevTrack01",
+                url="http://127.0.0.1:18732/stream/PrevTrack01",
+                position_sec=193.0,
+                duration_sec=200.0,
+                can_go_next=False,
+            )
+
+            async def stall_last_http_track() -> None:
+                await asyncio.sleep(0.04)
+                app.state.mpris.state = NowPlayingState(
+                    amarok_running=True,
+                    playback_status="Paused",
+                    video_id="PrevTrack01",
+                    url="http://127.0.0.1:18732/stream/PrevTrack01",
+                    position_sec=197.0,
+                    duration_sec=200.0,
+                    can_go_next=False,
+                )
+
+            t_stall = asyncio.create_task(stall_last_http_track())
+            r2 = await client.get("/stream/NextTrack02", headers={"User-Agent": "Amarok/3.3.3"})
+            await t_stall
+            assert r2.status_code == 200
+            app.state.mpris.control_sync.assert_not_called()

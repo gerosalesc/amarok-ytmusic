@@ -69,6 +69,10 @@ POLL_INTERVAL_SECONDS = 3.0
 SCROBBLE_THRESHOLD_SECONDS = 15.0
 LOCAL_COLLECTION_TTL_SECONDS = 15.0
 ALLOWED_CONTROLS = {"PlayPause", "Play", "Pause", "Next", "Previous", "Stop"}
+POISONED_TRACK_TTL_SECONDS = 900.0
+POISONED_FAST_POLL_WINDOW_SECONDS = 8.0
+POISONED_FAST_POLL_INTERVAL_SECONDS = 0.4
+POISONED_ADVANCE_MARGIN_SECONDS = 1.2
 
 
 def parse_amarok_dbus_datetime(val: Any) -> float:
@@ -257,6 +261,8 @@ class NowPlayingState:
     has_local_file: bool = False
     scrobbled: bool = False
     last_synced_rating: str = ""
+    can_go_next: bool = False
+    loop_status: str = "None"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -297,6 +303,10 @@ class MPRISMonitor:
         self._last_seen_rating: float | None = None
         self._last_synced_like: str = ""
         self._local_lookup_ts: dict[str, float] = {}
+        self._last_user_pause_at: float = 0.0
+        self._poisoned_vids: dict[str, float] = {}
+        self._auto_advanced_vid: str = ""
+        self._auto_advanced_at: float = 0.0
 
     def start(self) -> None:
         if self._task and not self._task.done():
@@ -335,6 +345,8 @@ class MPRISMonitor:
         pos_us = int(props.get("Position") or 0)
         len_us = int(meta.get("mpris:length") or 0)
         rating = float(meta.get("xesam:userRating") or 0.0)
+        can_go_next = bool(props.get("CanGoNext") or False)
+        loop_status = str(props.get("LoopStatus") or "None")
 
         raw_artists = meta.get("xesam:artist") or []
         artist_str = ", ".join(str(a) for a in raw_artists) if isinstance(raw_artists, (list, tuple)) else str(raw_artists)
@@ -351,7 +363,44 @@ class MPRISMonitor:
             position_sec=round(max(0.0, pos_us / 1_000_000.0), 1),
             duration_sec=round(max(0.0, len_us / 1_000_000.0), 1),
             user_rating=round(rating, 2),
+            can_go_next=can_go_next,
+            loop_status=loop_status,
         )
+
+    def note_manual_control(self, command: str) -> None:
+        """Record user-initiated Pause/PlayPause/Stop so auto-unfreeze never overrides an explicit pause."""
+        if command in ("Pause", "PlayPause", "Stop"):
+            self._last_user_pause_at = time.monotonic()
+
+    def recently_paused_by_control(self, window_sec: float = 10.0) -> bool:
+        """Return True if a Pause/PlayPause/Stop command was recently issued via /api/mpris/control."""
+        return self._last_user_pause_at > 0.0 and (time.monotonic() - self._last_user_pause_at) <= window_sec
+
+    def _prune_poisoned_vids(self, now_mono: float | None = None) -> None:
+        ts = time.monotonic() if now_mono is None else now_mono
+        expired = [vid for vid, marked_at in self._poisoned_vids.items() if (ts - marked_at) > POISONED_TRACK_TTL_SECONDS]
+        for vid in expired:
+            self._poisoned_vids.pop(vid, None)
+
+    def mark_gapless_poisoned(self, video_id: str, reason: str = "") -> None:
+        """Flag a track whose pre-fetch hit EOF early so we can advance via MPRIS Next before Amarok stops."""
+        if not video_id:
+            return
+        now_mono = time.monotonic()
+        self._prune_poisoned_vids(now_mono)
+        self._poisoned_vids[video_id] = now_mono
+        log.warning(
+            "Marked %s as gapless-poisoned (%s); will auto-advance before EOS if Amarok drops next track",
+            video_id,
+            reason or "unknown",
+        )
+
+    def is_gapless_poisoned(self, video_id: str) -> bool:
+        """Return True if video_id is currently flagged as gapless-poisoned."""
+        if not video_id:
+            return False
+        self._prune_poisoned_vids()
+        return video_id in self._poisoned_vids
 
     def control_sync(self, command: str) -> bool:
         """Send an MPRIS2 playback control method call to Amarok."""
@@ -600,6 +649,9 @@ class MPRISMonitor:
                         asyncio.to_thread(self.importer.sync_tags_for_track_sync, self._active_vid)
                     )
 
+            if self._active_vid:
+                self._poisoned_vids.pop(self._active_vid, None)
+
             self._active_vid = snap.video_id
             self._play_started_at = now if (snap.is_ytmusic and snap.playback_status == "Playing") else None
             self._accumulated_play_sec = 0.0
@@ -708,6 +760,35 @@ class MPRISMonitor:
                         self._pre_play_score,
                     )
 
+        if snap.is_ytmusic and snap.video_id in self._poisoned_vids:
+            now_mono = time.monotonic()
+            self._prune_poisoned_vids(now_mono)
+            if snap.video_id in self._poisoned_vids:
+                dur = snap.duration_sec or self._active_duration_sec
+                recently_advanced = (
+                    snap.video_id == self._auto_advanced_vid
+                    and (now_mono - self._auto_advanced_at) < 30.0
+                )
+                if (
+                    snap.playback_status == "Playing"
+                    and snap.can_go_next
+                    and snap.loop_status != "Track"
+                    and dur >= 5.0
+                    and snap.position_sec >= 2.0
+                    and (dur - snap.position_sec) <= POISONED_ADVANCE_MARGIN_SECONDS
+                    and not recently_advanced
+                ):
+                    self._poisoned_vids.pop(snap.video_id, None)
+                    self._auto_advanced_vid = snap.video_id
+                    self._auto_advanced_at = now_mono
+                    log.info(
+                        "Auto-advancing gapless-poisoned track %s via MPRIS Next at %.1fs/%.1fs to prevent EngineController.cpp:889 stop",
+                        snap.video_id,
+                        snap.position_sec,
+                        dur,
+                    )
+                    asyncio.create_task(asyncio.to_thread(self.control_sync, "Next"))
+
         self._enrich_snapshot_from_cache(snap)
         snap.scrobbled = self._scrobbled_current
         snap.last_synced_rating = self._last_synced_like
@@ -719,4 +800,13 @@ class MPRISMonitor:
                 await self.refresh_once()
             except Exception as exc:
                 log.debug("MPRIS poll error: %s", exc)
-            await asyncio.sleep(POLL_INTERVAL_SECONDS)
+            sleep_sec = POLL_INTERVAL_SECONDS
+            if (
+                self.state.amarok_running
+                and self.state.playback_status == "Playing"
+                and self.state.video_id in self._poisoned_vids
+            ):
+                dur = self.state.duration_sec or self._active_duration_sec
+                if dur > 0 and (dur - self.state.position_sec) <= POISONED_FAST_POLL_WINDOW_SECONDS:
+                    sleep_sec = POISONED_FAST_POLL_INTERVAL_SECONDS
+            await asyncio.sleep(sleep_sec)

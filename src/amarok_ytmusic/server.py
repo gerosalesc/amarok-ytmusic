@@ -8,6 +8,7 @@ import mimetypes
 import os
 import struct
 import time
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -43,9 +44,43 @@ STREAM_START_DEADLINE_SECONDS = 11.5  # Strictly below GStreamer souphttpsrc's 1
 SAME_URL_403_RETRY_DELAYS = (0.35, 0.55)  # Fast same-URL retries for cold-edge CDN 403s
 FRESH_URL_MAX_AGE_SECONDS = 60.0  # Only retry same URL on 403 when freshly resolved in-process
 
+# Amarok 3.3.3 GStreamer playbin3 gapless-transition race & cb_buffering freeze workarounds:
+# 1) If playbin3 reaches HTTP EOF on a pre-fetched next track *before* STREAM_START fires for it,
+#    playbin3 emits about-to-finish while Playlist::Actions::m_nextTrackCandidate is still non-zero,
+#    causing Amarok to drop the subsequent track and stop playback at track end (EngineController.cpp:889).
+# 2) On fast localhost buffering (1%->100%), Amarok's EngineGstPipeline::cb_buffering() queues
+#    setState(PAUSED) then setState(PLAYING) before m_currentState leaves PLAYING, dropping PLAYING
+#    and freezing Amarok in Paused on the previous track.
+GAPLESS_TAIL_HOLD_BYTES = 16 * 1024  # Withhold final <=16 KiB until Amarok enters the track
+GAPLESS_MIN_HOLD_FILE_BYTES = 64 * 1024  # Never hold tiny clips (<64 KiB; skip WAV uses its own hold)
+GAPLESS_TAIL_DRIP_INTERVAL_SECONDS = 0.5  # MPRIS poll interval during tail hold
+GAPLESS_TAIL_KEEPALIVE_INTERVAL_SECONDS = 4.0  # Keepalive drip interval (< souphttpsrc 15s timeout)
+GAPLESS_TAIL_KEEPALIVE_BYTES = 16  # 16 B every 4s stretches 16 KiB to >68 minutes
+GAPLESS_TAIL_SETTLE_SECONDS = 0.35  # Brief grace after MPRIS sees the new track so Qt slots settle
+GAPLESS_TAIL_MAX_HOLD_SECONDS = 60.0  # Upper bound on tail hold so a stream never hangs indefinitely
+GAPLESS_PAUSED_MAX_HOLD_SECONDS = 90.0  # Slightly wider ceiling if user pauses after a freeze nudge
+GAPLESS_FALLBACK_HOLD_SECONDS = 14.0  # Fallback hold window when MPRIS is temporarily unavailable
+GAPLESS_FREEZE_NUDGE_DELAY_SECONDS = 9.0  # Above Amarok's ~2s normal aboutToFinish buffering pause
+GAPLESS_FREEZE_END_WINDOW_SECONDS = 10.0  # Real cb_buffering freezes occur within final ~10s of track
+GAPLESS_FREEZE_POLL_INTERVAL_SECONDS = 0.5  # Poll interval while pre-fetch body is still streaming
+SILENT_SKIP_DURATION_MS = 700  # Long enough that STREAM_START clears m_nextTrackCandidate before EOF
+SILENT_SKIP_HOLD_BYTES = 512  # Hold final 512 B (~32ms) of skip WAV until STREAM_START settles
+SILENT_SKIP_DIRECT_HOLD_SECONDS = 0.55  # Hold window for non-prefetched unavailable tracks
+UPSTREAM_INITIAL_BURST_BYTES = 2 * 1024 * 1024  # Full-speed initial 2 MiB for instant 100% buffering
+UPSTREAM_PACED_BYTES_PER_SEC = 192 * 1024  # Default ~1.5 Mbps (~5x 256kbps) gentle post-burst pacing
+UPSTREAM_PACED_MIN_BYTES_PER_SEC = 96 * 1024
+UPSTREAM_PACED_MAX_BYTES_PER_SEC = 384 * 1024
 
-def _build_silent_wav(duration_ms: int = 120, sample_rate: int = 8000) -> bytes:
-    """Build a valid tiny PCM WAV of silence so Amarok hits clean EOS instead of wedging GStreamer on 404."""
+
+def _is_amarok_client(request: Request) -> bool:
+    ua = (request.headers.get("user-agent") or "").lower()
+    return any(token in ua for token in ("amarok", "gstreamer", "souphttpsrc"))
+
+
+def _build_silent_wav(
+    duration_ms: int = SILENT_SKIP_DURATION_MS, sample_rate: int = 8000
+) -> bytes:
+    """Build a valid PCM WAV of silence so Amarok hits clean EOS instead of wedging GStreamer on 404."""
     num_samples = int(sample_rate * duration_ms / 1000)
     data_size = num_samples * 2  # 16-bit mono
     header = struct.pack(
@@ -200,12 +235,29 @@ def _apply_mp4_tag_mask(chunk: bytes, chunk_start: int, patch_offsets: list[int]
     return bytes(buf)
 
 
+def _mp4_tail_is_safe_to_hold(fh: Any, file_size: int, tail_bytes: int) -> bool:
+    """Return True if an MP4/M4A file is faststart (moov box is present and ends before the held tail)."""
+    if tail_bytes <= 0 or file_size <= tail_bytes:
+        return False
+    cutoff = file_size - tail_bytes
+    found_moov = False
+    for pos, _hdr_sz, sz, btype in _walk_mp4_boxes(fh, 0, file_size):
+        if btype == b"moov":
+            found_moov = True
+            if (pos + sz) > cutoff:
+                return False
+    return found_moov
+
+
 def _serve_local_file_with_range(
     file_path: Path,
     request: Request,
     *,
     mask_mp4_tags: bool = True,
     cache_header: str = "HIT",
+    tail_drip_factory: Callable[[bytes], AsyncIterator[bytes]] | None = None,
+    on_stream_start: Callable[[], None] | None = None,
+    on_stream_close: Callable[[], None] | None = None,
 ) -> Response:
     """Serve a locally cached audio file with HTTP Range (206 Partial Content) support.
 
@@ -219,11 +271,8 @@ def _serve_local_file_with_range(
             fh.close()
             raise HTTPException(status_code=404, detail="Cached audio file is empty")
         media_type = _media_type_for_path(file_path)
-        patch_offsets = (
-            _find_mp4_tag_box_type_offsets_fh(fh, file_size)
-            if mask_mp4_tags and file_path.suffix.lower() in (".m4a", ".mp4")
-            else []
-        )
+        is_mp4 = file_path.suffix.lower() in (".m4a", ".mp4")
+        patch_offsets = _find_mp4_tag_box_type_offsets_fh(fh, file_size) if (mask_mp4_tags and is_mp4) else []
 
         range_header = request.headers.get("range")
         start = 0
@@ -267,9 +316,59 @@ def _serve_local_file_with_range(
         if request.method == "HEAD":
             fh.close()
             return Response(status_code=status_code, headers=headers, media_type=media_type)
+
+        tail_len = 0
+        if (
+            tail_drip_factory is not None
+            and start == 0
+            and end == file_size - 1
+            and length >= GAPLESS_MIN_HOLD_FILE_BYTES
+            and GAPLESS_TAIL_HOLD_BYTES > 0
+        ):
+            candidate_tail = min(GAPLESS_TAIL_HOLD_BYTES, length // 8)
+            if candidate_tail > 0 and (not is_mp4 or _mp4_tail_is_safe_to_hold(fh, file_size, candidate_tail)):
+                tail_len = candidate_tail
     except Exception:
         fh.close()
         raise
+
+    if tail_len > 0 and tail_drip_factory is not None:
+        async def paced_file_iter() -> AsyncIterator[bytes]:
+            tail_data = b""
+            if on_stream_start is not None:
+                on_stream_start()
+            try:
+                try:
+                    fh.seek(start)
+                    body_remaining = length - tail_len
+                    cursor = start
+                    while body_remaining > 0:
+                        chunk = fh.read(min(CHUNK_SIZE, body_remaining))
+                        if not chunk:
+                            break
+                        if patch_offsets:
+                            chunk = _apply_mp4_tag_mask(chunk, cursor, patch_offsets)
+                        cursor += len(chunk)
+                        body_remaining -= len(chunk)
+                        yield chunk
+                    if body_remaining == 0:
+                        raw_tail = fh.read(tail_len)
+                        if raw_tail:
+                            tail_data = (
+                                _apply_mp4_tag_mask(raw_tail, cursor, patch_offsets)
+                                if patch_offsets
+                                else raw_tail
+                            )
+                finally:
+                    fh.close()
+                if tail_data:
+                    async for piece in tail_drip_factory(tail_data):
+                        yield piece
+            finally:
+                if on_stream_close is not None:
+                    on_stream_close()
+
+        return StreamingResponse(paced_file_iter(), status_code=status_code, headers=headers, media_type=media_type)
 
     def file_iter():
         try:
@@ -315,11 +414,15 @@ def create_app(
     mpris = MPRISMonitor(catalog, auth_manager, metadata_store=metadata_store, importer=importer)
 
     http_client: httpx.AsyncClient | None = None
+    shutdown_event = asyncio.Event()
     last_bg_verify_at: float = 0.0
+    last_amarok_stream_vid: str = ""
+    last_amarok_stream_at: float = 0.0
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         nonlocal http_client
+        shutdown_event.clear()
         startup_settings = settings_store.load()
         use_v4 = startup_settings.use_ipv4_only()
         configure_ipv4_preference(use_v4)
@@ -336,6 +439,7 @@ def create_app(
         try:
             yield
         finally:
+            shutdown_event.set()
             await importer.stop()
             if enable_mpris:
                 await mpris.stop()
@@ -356,6 +460,7 @@ def create_app(
     app.state.ampache = ampache
     app.state.watcher = watcher
     app.state.mpris = mpris
+    app.state.shutdown_event = shutdown_event
 
     async def _verify_session_on_handshake() -> None:
         settings = settings_store.load()
@@ -695,6 +800,7 @@ def create_app(
     async def api_mpris_control(req: MPRISControlRequest) -> dict[str, Any]:
         if req.command not in ALLOWED_CONTROLS:
             raise HTTPException(status_code=400, detail=f"Unsupported command {req.command!r}")
+        mpris.note_manual_control(req.command)
         ok = await asyncio.to_thread(mpris.control_sync, req.command)
         if not ok:
             raise HTTPException(status_code=503, detail="Amarok is not reachable over MPRIS2 D-Bus")
@@ -1010,19 +1116,36 @@ def create_app(
             return None
         return start, min(end, total_size - 1), True
 
-    def _amarok_safe_skip_response(video_id: str, request: Request, reason: str) -> Response | None:
-        """If Amarok's GStreamer requests an unplayable track, return 120ms silence so Amarok skips cleanly.
+    async def _sleep_interruptible(seconds: float) -> bool:
+        """Sleep up to `seconds`, returning True immediately if shutdown_event fires."""
+        if shutdown_event.is_set():
+            return True
+        try:
+            await asyncio.wait_for(shutdown_event.wait(), timeout=max(0.01, seconds))
+            return True
+        except asyncio.TimeoutError:
+            return shutdown_event.is_set()
+
+    def _amarok_safe_skip_response(
+        video_id: str,
+        request: Request,
+        reason: str,
+        *,
+        prefetch_hold: Any | None = None,
+    ) -> Response | None:
+        """If Amarok's GStreamer requests an unplayable track, return silent WAV so Amarok skips cleanly.
 
         Amarok 3.3.3's EngineGstPipeline::cb_error() never resets its GStreamer pipeline on HTTP 404/502,
-        permanently wedging playback until restart. A valid 120ms silent WAV triggers clean EOS instead.
+        permanently wedging playback until restart. A valid silent WAV triggers clean EOS instead, while
+        withholding its final bytes briefly ensures slotNewTrackPlaying clears m_nextTrackCandidate first.
         """
-        ua = (request.headers.get("user-agent") or "").lower()
-        if not any(token in ua for token in ("amarok", "gstreamer", "souphttpsrc")):
+        if not _is_amarok_client(request):
             return None
         log.warning(
-            "Track %s unavailable (%s); returning 120ms silent WAV so Amarok advances without wedging",
+            "Track %s unavailable (%s); returning %dms silent WAV so Amarok advances without wedging",
             video_id,
             reason,
+            SILENT_SKIP_DURATION_MS,
         )
         total = len(SILENT_SKIP_WAV)
         parsed = _parse_range_header(request.headers.get("range"), total)
@@ -1037,12 +1160,369 @@ def create_app(
         }
         if is_partial:
             headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+            return Response(
+                content=b"" if request.method == "HEAD" else payload,
+                status_code=206,
+                headers=headers,
+                media_type="audio/wav",
+            )
+        if request.method == "HEAD":
+            return Response(content=b"", status_code=200, headers=headers, media_type="audio/wav")
+
+        hold_bytes = min(SILENT_SKIP_HOLD_BYTES, len(payload) // 4)
+        if prefetch_hold is not None and hold_bytes > 0 and mpris.state.amarok_running:
+            async def skip_prefetch_iter() -> AsyncIterator[bytes]:
+                prefetch_hold.start_watcher()
+                try:
+                    yield payload[:-hold_bytes]
+                    async for piece in prefetch_hold.drip_tail(payload[-hold_bytes:]):
+                        yield piece
+                finally:
+                    prefetch_hold.stop_watcher()
+
+            return StreamingResponse(
+                skip_prefetch_iter(),
+                status_code=200,
+                headers=headers,
+                media_type="audio/wav",
+            )
+
+        if mpris.state.amarok_running and SILENT_SKIP_DIRECT_HOLD_SECONDS > 0 and hold_bytes > 0:
+            async def skip_direct_iter() -> AsyncIterator[bytes]:
+                yield payload[:-hold_bytes]
+                await _sleep_interruptible(SILENT_SKIP_DIRECT_HOLD_SECONDS)
+                if await request.is_disconnected():
+                    return
+                yield payload[-hold_bytes:]
+
+            return StreamingResponse(
+                skip_direct_iter(),
+                status_code=200,
+                headers=headers,
+                media_type="audio/wav",
+            )
+
         return Response(
-            content=b"" if request.method == "HEAD" else payload,
-            status_code=206 if is_partial else 200,
+            content=payload,
+            status_code=200,
             headers=headers,
             media_type="audio/wav",
         )
+
+    class _GaplessPrefetchHold:
+        """Coordinates pre-fetch cb_buffering freeze recovery and gapless EOF tail holding."""
+
+        def __init__(
+            self,
+            video_id: str,
+            request: Request,
+            req_started_at: float,
+            same_track_initial_pos: float,
+            initial_vid: str,
+            initial_dur_sec: float,
+            initial_was_playing: bool,
+        ) -> None:
+            self.video_id = video_id
+            self.request = request
+            self.req_started_at = req_started_at
+            self.same_track_initial_pos = same_track_initial_pos
+            self.initial_vid = initial_vid
+            self.initial_dur_sec = initial_dur_sec
+            self.initial_was_playing = initial_was_playing
+            self.nudge_sent = False
+            self.paused_since: float | None = None
+            self.paused_pos: float | None = None
+            self.tail_phase = False
+            self._watcher_task: asyncio.Task[None] | None = None
+
+        def _track_has_entered(self, cur_snap: Any, now_mono: float) -> bool:
+            if not cur_snap.amarok_running:
+                return (now_mono - self.req_started_at) >= GAPLESS_FALLBACK_HOLD_SECONDS
+            if cur_snap.playback_status == "Stopped":
+                return True
+            if self.same_track_initial_pos >= 0.0:
+                return (
+                    cur_snap.video_id != self.video_id
+                    or cur_snap.position_sec < max(2.0, self.same_track_initial_pos - 1.5)
+                )
+            return cur_snap.video_id == self.video_id
+
+        def _prefetch_was_abandoned(self, cur_snap: Any) -> bool:
+            return bool(
+                cur_snap.amarok_running
+                and self.initial_vid
+                and self.same_track_initial_pos < 0.0
+                and cur_snap.video_id not in ("", self.initial_vid, self.video_id)
+            )
+
+        async def _get_fresh_snap(self) -> Any:
+            if enable_mpris:
+                try:
+                    return await asyncio.wait_for(mpris.refresh_once(), timeout=0.5)
+                except Exception:
+                    return mpris.state
+            return mpris.state
+
+        async def _maybe_nudge_buffering_freeze(self, cur_snap: Any, now_mono: float) -> None:
+            if (
+                not self.initial_was_playing
+                or self.nudge_sent
+                or not cur_snap.amarok_running
+                or mpris.recently_paused_by_control()
+            ):
+                self.paused_since = None
+                self.paused_pos = None
+                return
+
+            if self.same_track_initial_pos >= 0.0:
+                on_prev_track = (
+                    cur_snap.video_id == self.video_id
+                    and cur_snap.position_sec >= max(2.0, self.same_track_initial_pos - 1.5)
+                )
+            else:
+                on_prev_track = bool(self.initial_vid and cur_snap.video_id == self.initial_vid)
+
+            dur = cur_snap.duration_sec or self.initial_dur_sec
+            near_end = (dur <= 0.0) or ((dur - cur_snap.position_sec) <= GAPLESS_FREEZE_END_WINDOW_SECONDS)
+
+            if cur_snap.playback_status == "Paused" and on_prev_track and near_end:
+                if self.paused_since is None or (
+                    self.paused_pos is not None and abs(cur_snap.position_sec - self.paused_pos) >= 1.0
+                ):
+                    self.paused_since = now_mono
+                    self.paused_pos = cur_snap.position_sec
+                elif (now_mono - self.paused_since) >= max(0.0, GAPLESS_FREEZE_NUDGE_DELAY_SECONDS):
+                    nudge_cmd: str | None
+                    if (
+                        self.same_track_initial_pos < 0.0
+                        and cur_snap.can_go_next
+                        and cur_snap.loop_status != "Track"
+                    ):
+                        nudge_cmd = "Next"
+                    elif self.same_track_initial_pos >= 0.0 or (
+                        cur_snap.url and not cur_snap.url.startswith("http")
+                    ):
+                        nudge_cmd = "Play"
+                    else:
+                        nudge_cmd = None
+
+                    if nudge_cmd is not None:
+                        self.nudge_sent = True
+                        log.info(
+                            "Detected Amarok cb_buffering PAUSE freeze during pre-fetch of %s while %s stalled at %.1fs/%.1fs; sending single MPRIS %s nudge",
+                            self.video_id,
+                            self.initial_vid or self.video_id,
+                            cur_snap.position_sec,
+                            dur,
+                            nudge_cmd,
+                        )
+                        try:
+                            await asyncio.to_thread(mpris.control_sync, nudge_cmd)
+                        except Exception as exc:
+                            log.debug("MPRIS %s nudge failed for %s: %s", nudge_cmd, self.video_id, exc)
+            else:
+                self.paused_since = None
+                self.paused_pos = None
+
+        def start_watcher(self) -> None:
+            if (
+                not self.initial_was_playing
+                or GAPLESS_FREEZE_NUDGE_DELAY_SECONDS < 0
+                or self._watcher_task is not None
+            ):
+                return
+
+            async def _watch() -> None:
+                try:
+                    while not self.tail_phase and not self.nudge_sent and not shutdown_event.is_set():
+                        if await _sleep_interruptible(GAPLESS_FREEZE_POLL_INTERVAL_SECONDS):
+                            return
+                        if self.tail_phase or await self.request.is_disconnected():
+                            return
+                        cur_snap = await self._get_fresh_snap()
+                        now_mono = time.monotonic()
+                        if self._track_has_entered(cur_snap, now_mono) or self._prefetch_was_abandoned(cur_snap):
+                            return
+                        if (now_mono - self.req_started_at) >= max(
+                            GAPLESS_TAIL_MAX_HOLD_SECONDS, GAPLESS_PAUSED_MAX_HOLD_SECONDS
+                        ):
+                            return
+                        await self._maybe_nudge_buffering_freeze(cur_snap, now_mono)
+                except asyncio.CancelledError:
+                    return
+
+            self._watcher_task = asyncio.create_task(_watch())
+
+        def stop_watcher(self) -> None:
+            self.tail_phase = True
+            if self._watcher_task is not None and not self._watcher_task.done():
+                self._watcher_task.cancel()
+
+        def drip_tail(self, tail_data: bytes) -> AsyncIterator[bytes]:
+            async def _drip() -> AsyncIterator[bytes]:
+                self.stop_watcher()
+                if await self.request.is_disconnected():
+                    return
+                if shutdown_event.is_set():
+                    yield tail_data
+                    return
+                cur_snap = await self._get_fresh_snap()
+                if self._track_has_entered(cur_snap, time.monotonic()) or self._prefetch_was_abandoned(cur_snap):
+                    yield tail_data
+                    return
+
+                hold_started = time.monotonic()
+                last_drip_at = hold_started
+                pos = 0
+                n = len(tail_data)
+                keepalive_bytes = max(1, min(GAPLESS_TAIL_KEEPALIVE_BYTES, max(1, n // 32)))
+
+                while pos < n:
+                    if await self.request.is_disconnected():
+                        return
+                    if shutdown_event.is_set():
+                        yield tail_data[pos:]
+                        return
+
+                    now_mono = time.monotonic()
+                    remaining = n - pos
+                    if remaining > 1 and (now_mono - last_drip_at) >= max(
+                        0.01, GAPLESS_TAIL_KEEPALIVE_INTERVAL_SECONDS
+                    ):
+                        step = min(keepalive_bytes, remaining - 1)
+                        yield tail_data[pos : pos + step]
+                        pos += step
+                        last_drip_at = now_mono
+
+                    await _sleep_interruptible(GAPLESS_TAIL_DRIP_INTERVAL_SECONDS)
+                    if await self.request.is_disconnected():
+                        return
+
+                    now_mono = time.monotonic()
+                    cur_snap = await self._get_fresh_snap()
+                    await self._maybe_nudge_buffering_freeze(cur_snap, now_mono)
+                    entered = self._track_has_entered(cur_snap, now_mono)
+                    abandoned = self._prefetch_was_abandoned(cur_snap)
+                    shutting_down = shutdown_event.is_set()
+                    cap = (
+                        max(GAPLESS_TAIL_MAX_HOLD_SECONDS, GAPLESS_PAUSED_MAX_HOLD_SECONDS)
+                        if (
+                            cur_snap.amarok_running
+                            and cur_snap.playback_status == "Paused"
+                            and (self.nudge_sent or mpris.recently_paused_by_control())
+                        )
+                        else GAPLESS_TAIL_MAX_HOLD_SECONDS
+                    )
+                    timed_out = (now_mono - hold_started) >= max(0.0, cap)
+
+                    if entered or abandoned or timed_out or shutting_down:
+                        if (
+                            entered
+                            and not abandoned
+                            and not shutting_down
+                            and cur_snap.amarok_running
+                            and cur_snap.playback_status != "Stopped"
+                            and GAPLESS_TAIL_SETTLE_SECONDS > 0
+                        ):
+                            await _sleep_interruptible(GAPLESS_TAIL_SETTLE_SECONDS)
+                            if await self.request.is_disconnected():
+                                return
+                        if timed_out and not entered and not abandoned and not shutting_down:
+                            log.warning(
+                                "Gapless EOF tail hold timed out for %s after %.2fs (mpris=%s/%s, nudge_sent=%s); releasing EOF and marking poisoned",
+                                self.video_id,
+                                time.monotonic() - hold_started,
+                                cur_snap.playback_status,
+                                cur_snap.video_id,
+                                self.nudge_sent,
+                            )
+                            mpris.mark_gapless_poisoned(self.video_id, reason="tail_hold_timeout")
+                        else:
+                            log.debug(
+                                "Released gapless EOF tail for %s after %.2fs (entered=%s, abandoned=%s, shutdown=%s, mpris=%s/%s)",
+                                self.video_id,
+                                time.monotonic() - hold_started,
+                                entered,
+                                abandoned,
+                                shutting_down,
+                                cur_snap.playback_status,
+                                cur_snap.video_id,
+                            )
+                        yield tail_data[pos:]
+                        return
+
+            return _drip()
+
+    async def _plan_gapless_tail_hold(
+        video_id: str,
+        request: Request,
+        req_started_at: float,
+    ) -> _GaplessPrefetchHold | None:
+        """Build a pre-fetch coordinator when Amarok is pre-fetching a gapless next track.
+
+        Prevents GStreamer playbin3 from hitting HTTP EOF and firing about-to-finish *before*
+        STREAM_START clears Playlist::Actions::m_nextTrackCandidate in Amarok 3.3.3, and
+        auto-recovers from EngineGstPipeline::cb_buffering() PAUSE freezes.
+        """
+        if request.method != "GET" or not _is_amarok_client(request) or GAPLESS_TAIL_HOLD_BYTES <= 0:
+            return None
+
+        if enable_mpris:
+            try:
+                snap = await asyncio.wait_for(mpris.refresh_once(), timeout=0.5)
+            except Exception:
+                snap = mpris.state
+        else:
+            snap = mpris.state
+            if not snap.amarok_running:
+                return None
+
+        same_track_initial_pos = -1.0
+        if snap.amarok_running:
+            if snap.playback_status == "Playing" and snap.video_id != video_id:
+                same_track_initial_pos = -1.0
+            elif snap.playback_status == "Playing" and snap.video_id == video_id and snap.position_sec >= 2.0:
+                same_track_initial_pos = snap.position_sec
+            else:
+                return None
+        elif last_amarok_stream_vid and (req_started_at - last_amarok_stream_at) < 900.0:
+            same_track_initial_pos = -1.0
+        else:
+            return None
+
+        return _GaplessPrefetchHold(
+            video_id=video_id,
+            request=request,
+            req_started_at=req_started_at,
+            same_track_initial_pos=same_track_initial_pos,
+            initial_vid=snap.video_id if snap.amarok_running else "",
+            initial_dur_sec=snap.duration_sec if snap.amarok_running else 0.0,
+            initial_was_playing=bool(snap.amarok_running and snap.playback_status == "Playing"),
+        )
+
+    def _compute_upstream_pace_bps(
+        stream: Any,
+        request: Request,
+        req_start: int,
+        req_end: int,
+        total_size: int,
+    ) -> int:
+        """Compute gentle post-burst pacing rate (bytes/sec) for Amarok live full-file streams."""
+        if (
+            request.method != "GET"
+            or not _is_amarok_client(request)
+            or req_start != 0
+            or req_end != total_size - 1
+            or UPSTREAM_PACED_BYTES_PER_SEC <= 0
+            or total_size <= UPSTREAM_INITIAL_BURST_BYTES
+            or (not enable_mpris and not mpris.state.amarok_running)
+        ):
+            return 0
+        abr = getattr(stream, "abr", None)
+        if abr is not None and abr > 0:
+            est = int((float(abr) * 1000.0 / 8.0) * 3.5)
+            return max(UPSTREAM_PACED_MIN_BYTES_PER_SEC, min(UPSTREAM_PACED_MAX_BYTES_PER_SEC, est))
+        return UPSTREAM_PACED_BYTES_PER_SEC
 
     def _record_stream_failure(video_id: str, exc_or_reason: Exception | str) -> None:
         if isinstance(exc_or_reason, httpx.ConnectError) or (
@@ -1061,6 +1541,14 @@ def create_app(
 
     @app.api_route("/stream/{video_id}", methods=["GET", "HEAD"])
     async def stream_audio(video_id: str, request: Request) -> Response:
+        nonlocal last_amarok_stream_vid, last_amarok_stream_at
+        req_started_at = time.monotonic()
+        prefetch_hold = await _plan_gapless_tail_hold(video_id, request, req_started_at)
+        tail_drip_factory = prefetch_hold.drip_tail if prefetch_hold is not None else None
+        if request.method == "GET" and _is_amarok_client(request):
+            last_amarok_stream_vid = video_id
+            last_amarok_stream_at = req_started_at
+
         # 1. Local-cache-first playback: serve directly from the offline cache folder whenever available.
         # On-the-fly 4-byte MP4 udta/meta -> free masking keeps exact byte offsets/seeking while preventing
         # Amarok's GStreamer MetaStream::Track from resetting HTTP stream duration to 0:00.
@@ -1068,7 +1556,13 @@ def create_app(
         if local_path is not None:
             log.debug("Serving %s from local offline cache: %s", video_id, local_path)
             return _serve_local_file_with_range(
-                local_path, request, mask_mp4_tags=True, cache_header="HIT"
+                local_path,
+                request,
+                mask_mp4_tags=True,
+                cache_header="HIT",
+                tail_drip_factory=tail_drip_factory,
+                on_stream_start=prefetch_hold.start_watcher if prefetch_hold is not None else None,
+                on_stream_close=prefetch_hold.stop_watcher if prefetch_hold is not None else None,
             )
 
         # 2. Cache MISS: resolve and proxy upstream YouTube audio within a strict startup deadline
@@ -1079,13 +1573,13 @@ def create_app(
                 video_id, deadline=start_deadline
             )
         except StreamResolutionError as exc:
-            skip = _amarok_safe_skip_response(video_id, request, str(exc))
+            skip = _amarok_safe_skip_response(video_id, request, str(exc), prefetch_hold=prefetch_hold)
             if skip is not None:
                 _record_stream_failure(video_id, exc)
                 return skip
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-            skip = _amarok_safe_skip_response(video_id, request, str(exc))
+            skip = _amarok_safe_skip_response(video_id, request, str(exc), prefetch_hold=prefetch_hold)
             if skip is not None:
                 _record_stream_failure(video_id, exc)
                 return skip
@@ -1124,7 +1618,7 @@ def create_app(
                 if chunk_mime:
                     media_type = chunk_mime
             except (StreamResolutionError, httpx.HTTPError, asyncio.TimeoutError) as exc:
-                skip = _amarok_safe_skip_response(video_id, request, str(exc))
+                skip = _amarok_safe_skip_response(video_id, request, str(exc), prefetch_hold=prefetch_hold)
                 if skip is not None:
                     _record_stream_failure(video_id, exc)
                     return skip
@@ -1133,20 +1627,96 @@ def create_app(
             # Defer background metadata + offline caching until upstream playback starts cleanly.
             _schedule_background_import(video_id, request)
 
+            hold_tail_len = (
+                min(GAPLESS_TAIL_HOLD_BYTES, expected_len // 8)
+                if (
+                    tail_drip_factory is not None
+                    and req_start == 0
+                    and req_end == total_size - 1
+                    and expected_len >= GAPLESS_MIN_HOLD_FILE_BYTES
+                    and GAPLESS_TAIL_HOLD_BYTES > 0
+                )
+                else 0
+            )
+            body_end = req_end - hold_tail_len
+            pace_bps = _compute_upstream_pace_bps(stream, request, req_start, req_end, total_size)
+
             async def chunked_body_iter():
-                yield first_chunk
-                cursor = req_start + len(first_chunk)
-                while cursor <= req_end:
-                    c_end = min(cursor + UPSTREAM_RANGE_CHUNK - 1, req_end)
-                    try:
-                        data, _ = await _fetch_upstream_chunk(video_id, cursor, c_end)
-                    except (StreamResolutionError, httpx.HTTPError) as exc:
-                        log.warning(
-                            "Mid-stream chunk %d-%d failed for %s: %s", cursor, c_end, video_id, exc
-                        )
-                        return
-                    yield data
-                    cursor += len(data)
+                if hold_tail_len > 0 and prefetch_hold is not None:
+                    prefetch_hold.start_watcher()
+                try:
+                    tail_buf = bytearray()
+                    body_sent = 0
+                    pace_origin: float | None = None
+
+                    async def _emit_chunk(chunk_start: int, data: bytes) -> AsyncIterator[bytes]:
+                        nonlocal body_sent, pace_origin
+                        if hold_tail_len > 0 and (chunk_start + len(data) - 1) > body_end:
+                            body_take = max(0, (body_end + 1) - chunk_start)
+                            body_part = data[:body_take]
+                            tail_buf.extend(data[body_take:])
+                        else:
+                            body_part = data
+
+                        if not body_part:
+                            return
+                        if pace_bps <= 0:
+                            body_sent += len(body_part)
+                            yield body_part
+                            return
+
+                        offset = 0
+                        part_len = len(body_part)
+                        while offset < part_len:
+                            if await request.is_disconnected():
+                                return
+                            slice_data = body_part[offset : offset + CHUNK_SIZE]
+                            offset += len(slice_data)
+                            yield slice_data
+                            body_sent += len(slice_data)
+                            if body_sent > UPSTREAM_INITIAL_BURST_BYTES:
+                                if pace_origin is None:
+                                    pace_origin = time.monotonic()
+                                paced_bytes = body_sent - UPSTREAM_INITIAL_BURST_BYTES
+                                sleep_for = (paced_bytes / pace_bps) - (time.monotonic() - pace_origin)
+                                if sleep_for > 0.01:
+                                    await asyncio.sleep(sleep_for)
+
+                    async for piece in _emit_chunk(req_start, first_chunk):
+                        yield piece
+
+                    cursor = req_start + len(first_chunk)
+                    completed = True
+                    while cursor <= req_end:
+                        if await request.is_disconnected():
+                            return
+                        c_end = min(cursor + UPSTREAM_RANGE_CHUNK - 1, req_end)
+                        try:
+                            data, _ = await _fetch_upstream_chunk(video_id, cursor, c_end)
+                        except (StreamResolutionError, httpx.HTTPError) as exc:
+                            log.warning(
+                                "Mid-stream chunk %d-%d failed for %s: %s", cursor, c_end, video_id, exc
+                            )
+                            completed = False
+                            break
+                        async for piece in _emit_chunk(cursor, data):
+                            yield piece
+                        cursor += len(data)
+
+                    if not completed and _is_amarok_client(request):
+                        mpris.mark_gapless_poisoned(video_id, reason="upstream_chunk_failed")
+
+                    if tail_buf:
+                        if await request.is_disconnected():
+                            return
+                        if completed and tail_drip_factory is not None:
+                            async for piece in tail_drip_factory(bytes(tail_buf)):
+                                yield piece
+                        else:
+                            yield bytes(tail_buf)
+                finally:
+                    if hold_tail_len > 0 and prefetch_hold is not None:
+                        prefetch_hold.stop_watcher()
 
             return StreamingResponse(
                 chunked_body_iter(),
@@ -1174,7 +1744,7 @@ def create_app(
                 else await send_coro
             )
         except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-            skip = _amarok_safe_skip_response(video_id, request, str(exc))
+            skip = _amarok_safe_skip_response(video_id, request, str(exc), prefetch_hold=prefetch_hold)
             if skip is not None:
                 _record_stream_failure(video_id, exc)
                 return skip
@@ -1190,7 +1760,7 @@ def create_app(
             st = upstream.status_code
             await upstream.aclose()
             reason = f"Upstream HTTP {st}"
-            skip = _amarok_safe_skip_response(video_id, request, reason)
+            skip = _amarok_safe_skip_response(video_id, request, reason, prefetch_hold=prefetch_hold)
             if skip is not None:
                 _record_stream_failure(video_id, reason)
                 return skip

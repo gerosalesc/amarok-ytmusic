@@ -254,3 +254,59 @@ def test_restart_amarok_sync_when_not_running(tmp_path: Path, monkeypatch) -> No
     }
     quit_mock.assert_not_called()
     launch_mock.assert_called_once_with(is_flatpak=False)
+
+
+async def test_mpris_auto_advances_poisoned_track_before_eos(tmp_path: Path) -> None:
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    auth = AuthManager(store)
+    auth.is_authenticated = MagicMock(return_value=False)
+    catalog = YTMusicCatalogClient(auth)
+
+    monitor = MPRISMonitor(catalog, auth)
+    monitor.control_sync = MagicMock(return_value=True)
+    monitor.mark_gapless_poisoned("Poisoned001", "tail_hold_timeout")
+    assert monitor.is_gapless_poisoned("Poisoned001")
+
+    base = dict(
+        amarok_running=True,
+        is_ytmusic=True,
+        playback_status="Playing",
+        video_id="Poisoned001",
+        title="Poisoned Song",
+        url="http://127.0.0.1:18732/stream/Poisoned001",
+        duration_sec=200.0,
+        can_go_next=True,
+        loop_status="None",
+    )
+
+    # Mid-track does NOT advance
+    await monitor._process_snapshot(NowPlayingState(**base, position_sec=50.0))
+    await asyncio.sleep(0.02)
+    monitor.control_sync.assert_not_called()
+
+    # Near end with can_go_next=False does NOT advance
+    await monitor._process_snapshot(
+        NowPlayingState(**{**base, "can_go_next": False}, position_sec=199.5)
+    )
+    await asyncio.sleep(0.02)
+    monitor.control_sync.assert_not_called()
+
+    # Near end with loop_status="Track" does NOT advance
+    await monitor._process_snapshot(
+        NowPlayingState(**{**base, "loop_status": "Track"}, position_sec=199.5)
+    )
+    await asyncio.sleep(0.02)
+    monitor.control_sync.assert_not_called()
+
+    # Near end with can_go_next=True and loop_status="None" advances ONCE and clears poison
+    await monitor._process_snapshot(NowPlayingState(**base, position_sec=199.2))
+    await asyncio.sleep(0.03)
+    monitor.control_sync.assert_called_once_with("Next")
+    assert not monitor.is_gapless_poisoned("Poisoned001")
+
+    # Non-poisoned track near end NEVER auto-advances
+    await monitor._process_snapshot(
+        NowPlayingState(**{**base, "video_id": "Healthy0002"}, position_sec=199.5)
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.control_sync.call_count == 1
