@@ -266,6 +266,41 @@
     .track-sub { color: var(--muted); font-size: 0.82rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     audio { width: 100%; margin-top: 12px; display: none; }
     code { background: var(--bg); padding: 2px 6px; border-radius: 5px; font-size: 0.84rem; color: var(--kde-blue); }
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .preset-btn {
+      background: var(--surface-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.82rem;
+      transition: all 0.15s;
+    }
+    .preset-btn:hover { border-color: var(--kde-blue); color: var(--text); }
+    .preset-btn.active {
+      background: rgba(61, 174, 233, 0.18);
+      color: var(--kde-blue);
+      border-color: var(--kde-blue);
+    }
+    .modifier-box {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: 0.83rem;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+    .modifier-box strong { color: var(--text); }
+    select:disabled { opacity: 0.45; cursor: not-allowed; }
   </style>
 </head>
 <body>
@@ -424,6 +459,77 @@
           </div>
         </div>
         <div class="banner" id="oauthBanner"></div>
+      </div>
+    </section>
+
+    <!-- Search Grouping & Sorting (Amarok) -->
+    <section class="card">
+      <h2>Search Grouping &amp; Sorting (Amarok)</h2>
+      <p class="subtitle" style="margin-bottom: 12px;">
+        Customize how search results inside <strong>Internet → Ampache (YouTube Music)</strong> are grouped across Amarok's 2-level tree and ordered. Saving rotates the Ampache session so your next search applies immediately.
+      </p>
+      <div class="preset-row" id="searchPresetRow">
+        <button type="button" class="preset-btn" data-l1="artist" data-l2="album" data-scope="songs" onclick="applySearchPreset('artist','album','songs')">Songs: Artist → Album</button>
+        <button type="button" class="preset-btn" data-l1="artist" data-l2="none" data-scope="songs" onclick="applySearchPreset('artist','none','songs')">Only by Artist</button>
+        <button type="button" class="preset-btn" data-l1="album" data-l2="none" data-scope="albums" onclick="applySearchPreset('album','none','albums')">Only by Album</button>
+        <button type="button" class="preset-btn" data-l1="year" data-l2="none" data-scope="songs" onclick="applySearchPreset('year','none','songs')">Only by Year</button>
+        <button type="button" class="preset-btn" data-l1="type" data-l2="none" data-scope="all" onclick="applySearchPreset('type','none','all')">By Result Type</button>
+        <button type="button" class="preset-btn" data-l1="none" data-l2="none" data-scope="songs" onclick="applySearchPreset('none','none','songs')">Flat Songs</button>
+        <button type="button" class="preset-btn" data-l1="default" data-l2="album" data-scope="songs" onclick="applySearchPreset('default','album','songs')">Classic Mixed</button>
+      </div>
+      <div class="row">
+        <div>
+          <label for="searchGroupL1Select">Level 1 Grouping (Top Folder)</label>
+          <select id="searchGroupL1Select" onchange="syncSearchControls()">
+            <option value="default">Classic Mixed (Search + Artists)</option>
+            <option value="artist">Artist</option>
+            <option value="album">Album</option>
+            <option value="year">Release Year</option>
+            <option value="type">Result Type (Songs / Videos / Albums…)</option>
+            <option value="none">Flat (No Top Group)</option>
+          </select>
+        </div>
+        <div>
+          <label for="searchGroupL2Select">Level 2 Sub-Grouping (Inside Folder)</label>
+          <select id="searchGroupL2Select" onchange="syncSearchControls()">
+            <option value="album">Album</option>
+            <option value="artist">Artist</option>
+            <option value="year">Release Year</option>
+            <option value="type">Result Type</option>
+            <option value="none">None (Tracks Directly)</option>
+          </select>
+        </div>
+        <div>
+          <label for="searchSortSelect">Sort Order</label>
+          <select id="searchSortSelect">
+            <option value="relevance">Relevance (YouTube Music)</option>
+            <option value="title_asc">Title A → Z</option>
+            <option value="title_desc">Title Z → A</option>
+          </select>
+        </div>
+        <div>
+          <label for="searchScopeSelect">Result Scope</label>
+          <select id="searchScopeSelect" onchange="syncSearchControls()">
+            <option value="songs">Songs</option>
+            <option value="all">Songs + Videos</option>
+            <option value="albums">Albums (Full Tracklists)</option>
+            <option value="videos">Videos &amp; Live</option>
+            <option value="playlists">Playlists</option>
+            <option value="artists">Artists Only</option>
+          </select>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="primary" id="btnSaveSearchSettings" onclick="saveSearchSettings()">Save Search Settings</button>
+      </div>
+      <div class="banner" id="searchSettingsBanner"></div>
+      <div class="modifier-box">
+        <strong>Per-query inline modifiers in Amarok's search bar:</strong><br/>
+        Wrap quoted queries with <code>group:</code> / <code>sort:</code> / <code>only:</code>, or join unquoted terms with <code>+</code> and <code>=</code>:<br/>
+        • <code>"modern crusaders group:artist/album sort:title"</code> &nbsp;•&nbsp;
+        <code>"modern crusaders group:year"</code> &nbsp;•&nbsp;
+        <code>"modern crusaders group:album only:albums"</code> &nbsp;•&nbsp;
+        <code>modern+crusaders+group=artist+sort=za</code>
       </div>
     </section>
 
@@ -723,6 +829,19 @@
         if (typeof data.maxCollectionCacheMb === "number") {
           document.getElementById("maxCacheMbInput").value = data.maxCollectionCacheMb;
         }
+        if (data.searchGroupLevel1) {
+          document.getElementById("searchGroupL1Select").value = data.searchGroupLevel1;
+        }
+        if (data.searchGroupLevel2) {
+          document.getElementById("searchGroupL2Select").value = data.searchGroupLevel2;
+        }
+        if (data.searchSort) {
+          document.getElementById("searchSortSelect").value = data.searchSort;
+        }
+        if (data.searchScope) {
+          document.getElementById("searchScopeSelect").value = data.searchScope;
+        }
+        syncSearchControls();
         if (data.cacheStats) {
           updateDiskUsagePill(data.cacheStats);
         }
@@ -1103,12 +1222,72 @@
       await refreshStatus(false);
     }
 
+    function syncSearchControls() {
+      const l1El = document.getElementById("searchGroupL1Select");
+      const l2El = document.getElementById("searchGroupL2Select");
+      const scopeEl = document.getElementById("searchScopeSelect");
+      if (!l1El || !l2El || !scopeEl) return;
+
+      const l1 = l1El.value;
+      const disableL2 = l1 === "default" || l1 === "none";
+      l2El.disabled = disableL2;
+      if (l1 === "none") {
+        l2El.value = "none";
+      } else if (!disableL2 && l2El.value === l1) {
+        l2El.value = "none";
+      }
+
+      const l2 = l2El.value;
+      const scope = scopeEl.value;
+      document.querySelectorAll("#searchPresetRow .preset-btn").forEach(btn => {
+        const match =
+          btn.dataset.l1 === l1 &&
+          btn.dataset.l2 === l2 &&
+          btn.dataset.scope === scope;
+        btn.classList.toggle("active", match);
+      });
+    }
+
+    function applySearchPreset(l1, l2, scope) {
+      document.getElementById("searchGroupL1Select").value = l1;
+      document.getElementById("searchGroupL2Select").value = l2;
+      document.getElementById("searchScopeSelect").value = scope;
+      syncSearchControls();
+    }
+
+    async function saveSearchSettings() {
+      const btn = document.getElementById("btnSaveSearchSettings");
+      if (btn) btn.disabled = true;
+      try {
+        syncSearchControls();
+        const res = await api("/api/settings", {
+          method: "POST",
+          body: JSON.stringify({
+            search_group_level1: document.getElementById("searchGroupL1Select").value,
+            search_group_level2: document.getElementById("searchGroupL2Select").value,
+            search_sort: document.getElementById("searchSortSelect").value,
+            search_scope: document.getElementById("searchScopeSelect").value,
+          }),
+        });
+        showBanner(
+          "searchSettingsBanner",
+          "ok",
+          `Search settings saved (${res.searchGroupLevel1} → ${res.searchGroupLevel2}, sort: ${res.searchSort}, scope: ${res.searchScope}). Ampache session rotated so your next search in Amarok uses the new layout.`
+        );
+      } catch (err) {
+        showBanner("searchSettingsBanner", "err", err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     async function saveSettings() {
       const migrate = Boolean(document.getElementById("migrateCollectionCheck")?.checked);
       if (migrate) {
         showBanner("settingsBanner", "info", "Saving settings and migrating cached audio files…");
       }
       try {
+        syncSearchControls();
         const res = await api("/api/settings", {
           method: "POST",
           body: JSON.stringify({
@@ -1119,6 +1298,10 @@
             collection_dir: document.getElementById("collectionDirInput").value.trim(),
             max_collection_cache_mb: parseInt(document.getElementById("maxCacheMbInput").value || "0", 10),
             migrate_collection: migrate,
+            search_group_level1: document.getElementById("searchGroupL1Select").value,
+            search_group_level2: document.getElementById("searchGroupL2Select").value,
+            search_sort: document.getElementById("searchSortSelect").value,
+            search_scope: document.getElementById("searchScopeSelect").value,
           }),
         });
         document.getElementById("collectionDirInput").value = res.collectionDir || "";

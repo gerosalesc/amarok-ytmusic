@@ -11,6 +11,11 @@ from pathlib import Path
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18732
 
+SEARCH_GROUP_LEVEL1_OPTIONS = ("default", "artist", "album", "year", "type", "none")
+SEARCH_GROUP_LEVEL2_OPTIONS = ("album", "artist", "year", "type", "none")
+SEARCH_SORT_OPTIONS = ("relevance", "title_asc", "title_desc")
+SEARCH_SCOPE_OPTIONS = ("songs", "all", "albums", "videos", "playlists", "artists")
+
 FLATPAK_AMAROK_DATA = Path.home() / ".var" / "app" / "org.kde.amarok" / "data" / "amarok"
 NATIVE_AMAROK_DATA = Path.home() / ".local" / "share" / "amarok"
 
@@ -63,6 +68,10 @@ class AppSettings:
     collection_dir: str = ""  # Defaults to ~/Music/YouTube Music when empty
     max_collection_cache_mb: int = 0  # 0 = unlimited (keep every listened song)
     prefer_ipv4: bool = True  # Avoid broken/blackholed residential IPv6 stalls to YouTube
+    search_group_level1: str = "default"
+    search_group_level2: str = "album"
+    search_sort: str = "relevance"
+    search_scope: str = "songs"
 
     def use_ipv4_only(self) -> bool:
         if os.environ.get("AMAROK_YTMUSIC_ALLOW_IPV6", "").strip().lower() in ("1", "true", "yes"):
@@ -140,7 +149,16 @@ class SettingsStore:
         try:
             raw = json.loads(self.settings_path.read_text(encoding="utf-8"))
             valid = {k: v for k, v in raw.items() if k in AppSettings.__dataclass_fields__}
-            return AppSettings(**valid)
+            settings = AppSettings(**valid)
+            if settings.search_group_level1 not in SEARCH_GROUP_LEVEL1_OPTIONS:
+                settings.search_group_level1 = "default"
+            if settings.search_group_level2 not in SEARCH_GROUP_LEVEL2_OPTIONS:
+                settings.search_group_level2 = "album"
+            if settings.search_sort not in SEARCH_SORT_OPTIONS:
+                settings.search_sort = "relevance"
+            if settings.search_scope not in SEARCH_SCOPE_OPTIONS:
+                settings.search_scope = "songs"
+            return settings
         except Exception:
             return AppSettings()
 

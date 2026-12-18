@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import html
 import logging
 import time
@@ -46,6 +47,8 @@ class CatalogTrack:
     duration: str = ""
     year: int = 0
     info_html: str = ""
+    album_id: str = ""
+    result_type: str = "song"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +62,8 @@ class CatalogTrack:
             "duration": self.duration,
             "year": self.year,
             "infoHtml": self.info_html,
+            "albumId": self.album_id,
+            "resultType": self.result_type,
         }
 
 
@@ -142,6 +147,7 @@ class YTMusicCatalogClient:
         self.auth = auth_manager
         self._on_session_issue = on_session_issue
         self._cache: dict[str, tuple[float, Any]] = {}
+        self._album_year_cache: dict[str, tuple[float, int]] = {}
 
     def _maybe_report_session_issue(self, exc: Exception) -> None:
         if self._on_session_issue and self.auth.is_authenticated() and is_session_issue_error(exc):
@@ -149,6 +155,7 @@ class YTMusicCatalogClient:
 
     def clear_cache(self) -> None:
         self._cache.clear()
+        self._album_year_cache.clear()
 
     def _get_cached(self, key: str) -> Any | None:
         entry = self._cache.get(key)
@@ -172,14 +179,21 @@ class YTMusicCatalogClient:
         self._cache[key] = (time.time(), value)
         return value
 
-    def _to_track(self, raw: dict[str, Any], default_album: str = "YouTube Music") -> CatalogTrack | None:
+    def _to_track(
+        self,
+        raw: dict[str, Any],
+        default_album: str = "YouTube Music",
+        result_type: str = "song",
+    ) -> CatalogTrack | None:
         video_id = raw.get("videoId")
         if not video_id:
             return None
         settings = self.auth.get_settings()
         title = str(raw.get("title") or "Untitled Track").strip()
         artist = _join_artists(raw.get("artists"))
-        album = _extract_album_name(raw.get("album"), fallback=default_album)
+        raw_album = raw.get("album")
+        album = _extract_album_name(raw_album, fallback=default_album)
+        album_id = str(raw_album.get("id") or "").strip() if isinstance(raw_album, dict) else ""
         cover_url = _best_thumbnail(raw)
         duration = str(raw.get("duration") or "")
         if not duration and raw.get("duration_seconds"):
@@ -199,6 +213,8 @@ class YTMusicCatalogClient:
             duration=duration,
             year=year,
             info_html=_track_info_html(title, artist, album, duration, cover_url, str(video_id)),
+            album_id=album_id,
+            result_type=result_type,
         )
 
     def get_root_folders(self, query: str = "") -> list[dict[str, Any]]:
@@ -314,6 +330,103 @@ class YTMusicCatalogClient:
         result = [f.to_dict() for f in folders]
         return result if had_error else self._set_cached(cache_key, result)
 
+    def get_discover_folders(self) -> list[dict[str, Any]]:
+        """Extract Your Daily Discover and personalized mixes from the YouTube Music home feed."""
+        if not self.auth.is_authenticated():
+            return []
+        settings = self.auth.get_settings()
+        cache_key = f"discover_folders:{settings.auth_mode}:{settings.browser_source}"
+        cached = self._get_cached(cache_key)
+        if cached is not None:
+            return cached
+
+        yt = self.auth.create_ytmusic()
+        try:
+            sections = yt.get_home(limit=12) or []
+        except Exception as exc:
+            self._maybe_report_session_issue(exc)
+            log.warning("Failed to fetch home feed for Discover & Mixes: %s", exc)
+            return []
+
+        folders: list[CatalogFolder] = []
+        daily_tracks: list[dict[str, Any]] = []
+        mix_sections = (
+            "mixed for you",
+            "daily discover",
+            "new releases",
+            "listen again",
+            "forgotten favorites",
+            "quick picks",
+        )
+        priority_titles = (
+            "discover mix",
+            "new release mix",
+            "replay mix",
+            "archive mix",
+            "my supermix",
+            "supermix",
+        )
+        seen_playlists: set[str] = set()
+        raw_mixes: list[tuple[int, int, CatalogFolder]] = []
+        seq = 0
+
+        for sec in sections:
+            sec_title = str(sec.get("title") or "").strip()
+            sec_low = sec_title.lower()
+            contents = sec.get("contents") or []
+            is_daily = "daily discover" in sec_low
+            in_mix_section = any(tok in sec_low for tok in mix_sections)
+
+            for item in contents:
+                if is_daily and item.get("videoId"):
+                    daily_tracks.append(item)
+                pl_id = str(item.get("playlistId") or "").strip()
+                if not pl_id or item.get("videoId"):
+                    continue
+                if not (in_mix_section or pl_id.startswith("RDTMAK5uy_")):
+                    continue
+                if pl_id in seen_playlists:
+                    continue
+                seen_playlists.add(pl_id)
+                title = str(item.get("title") or "Mix").strip()
+                cover = _best_thumbnail(item)
+                title_low = title.lower()
+                prio = next((i for i, p in enumerate(priority_titles) if title_low == p), len(priority_titles))
+                raw_mixes.append(
+                    (
+                        prio,
+                        seq,
+                        CatalogFolder(
+                            name=title,
+                            callback_data=f"playlist:{pl_id}",
+                            cover_url=cover,
+                            info_html=_folder_info_html(title, sec_title or "Personalized Mix", cover),
+                        ),
+                    )
+                )
+                seq += 1
+
+        if daily_tracks:
+            daily_cover = _best_thumbnail(daily_tracks[0])
+            folders.append(
+                CatalogFolder(
+                    name="★ Your Daily Discover",
+                    callback_data="daily_discover",
+                    cover_url=daily_cover,
+                    info_html=_folder_info_html(
+                        "Your Daily Discover",
+                        "Tracks picked for you on YouTube Music's Daily Discover shelf.",
+                        daily_cover,
+                    ),
+                )
+            )
+
+        raw_mixes.sort(key=lambda entry: (entry[0], entry[1]))
+        folders.extend(entry[2] for entry in raw_mixes)
+
+        result = [f.to_dict() for f in folders]
+        return self._set_cached(cache_key, result) if result else result
+
     def search_artists(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
         """Search YouTube Music for matching artists (with browseId and thumbnail)."""
         query = query.strip()
@@ -349,6 +462,225 @@ class YTMusicCatalogClient:
             log.warning("Artist search failed for %r: %s", query, exc)
 
         return artists if had_error else self._set_cached(cache_key, artists)
+
+    def search_albums(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
+        """Search YouTube Music for matching albums (with browseId, artist, year, and coverUrl)."""
+        query = query.strip()
+        if not query:
+            return []
+        cache_key = f"search_albums:{query.lower()}:{limit}"
+        cached = self._get_cached(cache_key)
+        if cached is not None:
+            return cached
+
+        yt = self.auth.create_ytmusic()
+        albums: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        had_error = False
+        try:
+            raw = yt.search(query, filter="albums", limit=limit) or []
+            now = time.time()
+            for alb in raw:
+                browse_id = str(alb.get("browseId") or "").strip()
+                title = str(alb.get("title") or "").strip()
+                if not browse_id or not title or browse_id in seen:
+                    continue
+                seen.add(browse_id)
+                year = _safe_year(alb.get("year"))
+                if year > 0:
+                    self._album_year_cache[browse_id] = (now, year)
+                albums.append(
+                    {
+                        "browseId": browse_id,
+                        "title": title,
+                        "artist": _join_artists(alb.get("artists")),
+                        "year": year,
+                        "albumType": str(alb.get("type") or "Album"),
+                        "coverUrl": _best_thumbnail(alb),
+                    }
+                )
+        except Exception as exc:
+            had_error = True
+            log.warning("Album search failed for %r: %s", query, exc)
+
+        return albums if had_error else self._set_cached(cache_key, albums)
+
+    def search_playlists(self, query: str, limit: int = 12) -> list[dict[str, Any]]:
+        """Search YouTube Music for matching community playlists."""
+        query = query.strip()
+        if not query:
+            return []
+        cache_key = f"search_playlists:{query.lower()}:{limit}"
+        cached = self._get_cached(cache_key)
+        if cached is not None:
+            return cached
+
+        yt = self.auth.create_ytmusic()
+        playlists: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        had_error = False
+        try:
+            raw = yt.search(query, filter="community_playlists", limit=limit) or []
+            for pl in raw:
+                browse_id = str(pl.get("browseId") or pl.get("playlistId") or "").strip()
+                title = str(pl.get("title") or "").strip()
+                if not browse_id or not title:
+                    continue
+                pl_id = browse_id[2:] if browse_id.startswith("VL") else browse_id
+                if pl_id in seen:
+                    continue
+                seen.add(pl_id)
+                playlists.append(
+                    {
+                        "playlistId": pl_id,
+                        "title": title,
+                        "author": str(pl.get("author") or "Community Playlist"),
+                        "coverUrl": _best_thumbnail(pl),
+                    }
+                )
+        except Exception as exc:
+            had_error = True
+            log.warning("Playlist search failed for %r: %s", query, exc)
+
+        return playlists if had_error else self._set_cached(cache_key, playlists)
+
+    def _get_cached_album_year(self, album_id: str) -> int:
+        entry = self._album_year_cache.get(album_id)
+        if not entry:
+            return 0
+        ts, year = entry
+        if time.time() - ts > CACHE_TTL_SECONDS:
+            self._album_year_cache.pop(album_id, None)
+            return 0
+        return year
+
+    def resolve_track_years(
+        self,
+        query: str,
+        tracks: list[dict[str, Any]],
+        metadata_store: Any = None,
+        max_album_fetches: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Return shallow-copied track dicts with release years resolved from cache, store, and albums."""
+        copied = [dict(t) for t in tracks]
+        if not copied:
+            return copied
+
+        # 1. Check metadata_store and _album_year_cache
+        unresolved_album_ids: list[str] = []
+        seen_unresolved: set[str] = set()
+        for t in copied:
+            if int(t.get("year") or 0) > 0:
+                continue
+            vid = str(t.get("videoId") or "").strip()
+            if vid and metadata_store is not None:
+                try:
+                    cached_meta = metadata_store.get_track(vid)
+                    if cached_meta and int(getattr(cached_meta, "year", 0) or 0) > 0:
+                        t["year"] = int(cached_meta.year)
+                        continue
+                except Exception:
+                    pass
+            alb_id = str(t.get("albumId") or "").strip()
+            if alb_id:
+                cached_yr = self._get_cached_album_year(alb_id)
+                if cached_yr > 0:
+                    t["year"] = cached_yr
+                    continue
+                if alb_id not in seen_unresolved:
+                    seen_unresolved.add(alb_id)
+                    unresolved_album_ids.append(alb_id)
+
+        if not unresolved_album_ids:
+            return copied
+
+        # 2. Seed _album_year_cache from a single search_albums call
+        self.search_albums(query, limit=15)
+        still_unresolved: list[str] = []
+        for t in copied:
+            if int(t.get("year") or 0) > 0:
+                continue
+            alb_id = str(t.get("albumId") or "").strip()
+            if not alb_id:
+                continue
+            cached_yr = self._get_cached_album_year(alb_id)
+            if cached_yr > 0:
+                t["year"] = cached_yr
+            elif alb_id not in still_unresolved:
+                still_unresolved.append(alb_id)
+
+        # 3. Fetch remaining unique album years concurrently (capped at max_album_fetches)
+        to_fetch = still_unresolved[:max_album_fetches]
+        if to_fetch:
+            yt = self.auth.create_ytmusic()
+
+            def _fetch_album_year(aid: str) -> tuple[str, int]:
+                try:
+                    data = yt.get_album(aid) or {}
+                    return aid, _safe_year(data.get("year"))
+                except Exception as exc:
+                    log.debug("get_album year lookup failed for %s: %s", aid, exc)
+                    return aid, 0
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(to_fetch))) as pool:
+                now = time.time()
+                for aid, yr in pool.map(_fetch_album_year, to_fetch):
+                    if yr > 0:
+                        self._album_year_cache[aid] = (now, yr)
+
+            for t in copied:
+                if int(t.get("year") or 0) > 0:
+                    continue
+                alb_id = str(t.get("albumId") or "").strip()
+                if alb_id:
+                    yr = self._get_cached_album_year(alb_id)
+                    if yr > 0:
+                        t["year"] = yr
+
+        return copied
+
+    def search_tracks_for_grouping(
+        self,
+        query: str,
+        *,
+        include_songs: bool = True,
+        include_videos: bool = False,
+        resolve_years: bool = False,
+        metadata_store: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch and deduplicate song/video search tracks for custom grouping/sorting."""
+        query = query.strip()
+        if not query:
+            return []
+
+        results: list[dict[str, Any]] = []
+        seen_vids: set[str] = set()
+
+        sources: list[tuple[str, str]] = []
+        if include_songs:
+            sources.append((f"search_songs:{query}", "song"))
+        if include_videos:
+            sources.append((f"search_videos:{query}", "video"))
+
+        for cb, default_rtype in sources:
+            try:
+                batch = self.get_tracks_for_folder(cb)
+            except Exception as exc:
+                log.warning("Track search failed for %s: %s", cb, exc)
+                batch = []
+            for t in batch:
+                vid = str(t.get("videoId") or "").strip()
+                if not vid or vid in seen_vids:
+                    continue
+                seen_vids.add(vid)
+                item = dict(t)
+                if not item.get("resultType"):
+                    item["resultType"] = default_rtype
+                results.append(item)
+
+        if resolve_years and results:
+            results = self.resolve_track_years(query, results, metadata_store=metadata_store)
+        return results
 
     def get_artist_sections(self, browse_id: str, artist_name: str = "") -> list[dict[str, Any]]:
         """Return expandable sections for a YouTube Music artist: Top Songs, full Albums, and Singles."""
@@ -536,6 +868,7 @@ class YTMusicCatalogClient:
         yt = self.auth.create_ytmusic()
         raw_tracks: list[dict[str, Any]] = []
         default_album = "YouTube Music"
+        result_type = "song"
 
         try:
             if callback_data == "liked":
@@ -560,6 +893,23 @@ class YTMusicCatalogClient:
                             seen.add(vid)
                             raw_tracks.append(item)
                 default_album = "Quick Picks"
+            elif callback_data == "daily_discover":
+                try:
+                    sections = yt.get_home(limit=12) or []
+                except Exception as exc:
+                    self._maybe_report_session_issue(exc)
+                    log.warning("Failed to fetch daily discover feed: %s", exc)
+                    sections = []
+                seen_dd: set[str] = set()
+                for sec in sections:
+                    if "daily discover" not in str(sec.get("title") or "").lower():
+                        continue
+                    for item in sec.get("contents") or []:
+                        vid = item.get("videoId")
+                        if vid and vid not in seen_dd:
+                            seen_dd.add(vid)
+                            raw_tracks.append(item)
+                default_album = "Your Daily Discover"
             elif callback_data.startswith("playlist:"):
                 pl_id = callback_data.split(":", 1)[1]
                 data = yt.get_playlist(pl_id, limit=200) or {}
@@ -591,6 +941,7 @@ class YTMusicCatalogClient:
                 q = callback_data.split(":", 1)[1]
                 raw_tracks = yt.search(q, filter="videos", limit=20) or []
                 default_album = f"Videos: {q}"
+                result_type = "video"
             else:
                 log.warning("Unknown folder callback_data: %r", callback_data)
                 return []
@@ -600,12 +951,12 @@ class YTMusicCatalogClient:
 
         tracks: list[dict[str, Any]] = []
         for raw in raw_tracks:
-            track = self._to_track(raw, default_album=default_album)
+            track = self._to_track(raw, default_album=default_album, result_type=result_type)
             if track is not None:
                 tracks.append(track.to_dict())
 
         # Avoid caching empty personal-library results when offline or session expired
-        if not tracks and callback_data in ("liked", "library_songs", "home"):
+        if not tracks and callback_data in ("liked", "library_songs", "home", "daily_discover"):
             return []
 
         return self._set_cached(cache_key, tracks)

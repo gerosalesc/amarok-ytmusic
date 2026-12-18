@@ -119,6 +119,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Server URL : {settings.base_url}")
     print(f"Auth mode  : {settings.auth_mode} ({settings.browser_source or 'none'})")
     print(f"Quality    : {settings.audio_quality}")
+    print(
+        f"Search     : {settings.search_group_level1} / {settings.search_group_level2} "
+        f"| sort={settings.search_sort} | scope={settings.search_scope}"
+    )
     print(f"Cache dir  : {settings.resolved_collection_dir()}")
     print(f"Auto-cache : {'enabled' if settings.auto_import_collection else 'disabled'} (limit: {cap_label})")
     print(

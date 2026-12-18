@@ -1694,3 +1694,74 @@ async def test_stream_gapless_ignores_brief_normal_about_to_finish_pause_and_ski
             await t_stall
             assert r2.status_code == 200
             app.state.mpris.control_sync.assert_not_called()
+
+
+def test_search_settings_and_api_search_sorting(tmp_path: Path) -> None:
+    store = SettingsStore(config_dir=tmp_path / "cfg")
+    app = create_app(store=store, ipc_dir=tmp_path / "ipc", enable_ipc=False, enable_mpris=False)
+    app.state.catalog.search_songs_direct = MagicMock(
+        return_value=[
+            {"videoId": "v1", "itemName": "Zulu", "artist": "A", "album": "X"},
+            {"videoId": "v2", "itemName": "Alpha", "artist": "B", "album": "Y"},
+            {"videoId": "v3", "itemName": "Mike", "artist": "C", "album": "Z"},
+        ]
+    )
+
+    with TestClient(app) as client:
+        # 1. Default status exposes search defaults
+        r_status = client.get("/api/status")
+        assert r_status.status_code == 200
+        st = r_status.json()
+        assert st["searchGroupLevel1"] == "default"
+        assert st["searchGroupLevel2"] == "album"
+        assert st["searchSort"] == "relevance"
+        assert st["searchScope"] == "songs"
+
+        # 2. Invalid search option returns HTTP 400
+        for bad_payload in (
+            {"search_group_level1": "bogus"},
+            {"search_group_level2": "bogus"},
+            {"search_sort": "bogus"},
+            {"search_scope": "bogus"},
+        ):
+            r_bad = client.post("/api/settings", json=bad_payload)
+            assert r_bad.status_code == 400
+
+        # 3. Valid update persists and rotates Ampache session
+        old_token = app.state.ampache.session_token
+        r_ok = client.post(
+            "/api/settings",
+            json={
+                "search_group_level1": "artist",
+                "search_group_level2": "year",
+                "search_sort": "title_asc",
+                "search_scope": "all",
+            },
+        )
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert body["searchGroupLevel1"] == "artist"
+        assert body["searchGroupLevel2"] == "year"
+        assert body["searchSort"] == "title_asc"
+        assert body["searchScope"] == "all"
+        assert body["ampacheSessionRotated"] is True
+        assert app.state.ampache.session_token != old_token
+
+        persisted = store.load()
+        assert persisted.search_group_level1 == "artist"
+        assert persisted.search_group_level2 == "year"
+        assert persisted.search_sort == "title_asc"
+        assert persisted.search_scope == "all"
+
+        # 4. /api/search respects default search_sort and inline sort override
+        r_s1 = client.get("/api/search", params={"q": "enigma"})
+        assert r_s1.status_code == 200
+        assert [t["itemName"] for t in r_s1.json()["items"]] == ["Alpha", "Mike", "Zulu"]
+
+        r_s2 = client.get("/api/search", params={"q": "enigma sort:za"})
+        assert r_s2.status_code == 200
+        assert [t["itemName"] for t in r_s2.json()["items"]] == ["Zulu", "Mike", "Alpha"]
+
+        r_s3 = client.get("/api/search", params={"q": "enigma sort:rel"})
+        assert r_s3.status_code == 200
+        assert [t["itemName"] for t in r_s3.json()["items"]] == ["Zulu", "Alpha", "Mike"]

@@ -19,9 +19,18 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
-from .ampache_bridge import AmpacheBridge
+from .ampache_bridge import AmpacheBridge, parse_search_query
 from .auth import AuthError, AuthManager, detect_browser_from_user_agent, detect_browsers, is_session_issue_error
-from .config import SettingsStore, configure_ipv4_preference, get_ipc_dir, validate_cache_dir
+from .config import (
+    SEARCH_GROUP_LEVEL1_OPTIONS,
+    SEARCH_GROUP_LEVEL2_OPTIONS,
+    SEARCH_SCOPE_OPTIONS,
+    SEARCH_SORT_OPTIONS,
+    SettingsStore,
+    configure_ipv4_preference,
+    get_ipc_dir,
+    validate_cache_dir,
+)
 from .ipc_watcher import IPCWatcher
 from .metadata_store import (
     CachedUserProfile,
@@ -129,6 +138,10 @@ class SettingsUpdateRequest(BaseModel):
     collection_dir: str | None = None
     max_collection_cache_mb: int | None = None
     migrate_collection: bool = False
+    search_group_level1: str | None = None
+    search_group_level2: str | None = None
+    search_sort: str | None = None
+    search_scope: str | None = None
 
 
 class RateTrackRequest(BaseModel):
@@ -585,6 +598,10 @@ def create_app(
             "autoImportCollection": settings.auto_import_collection,
             "collectionDir": str(settings.resolved_collection_dir()),
             "maxCollectionCacheMb": settings.max_collection_cache_mb,
+            "searchGroupLevel1": settings.search_group_level1,
+            "searchGroupLevel2": settings.search_group_level2,
+            "searchSort": settings.search_sort,
+            "searchScope": settings.search_scope,
             "baseUrl": settings.base_url,
             "account": account,
             "verifyError": verify_error,
@@ -695,7 +712,36 @@ def create_app(
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         if req.max_collection_cache_mb is not None:
             settings.max_collection_cache_mb = max(0, int(req.max_collection_cache_mb))
+
+        search_prefs_changed = False
+        if req.search_group_level1 is not None:
+            if req.search_group_level1 not in SEARCH_GROUP_LEVEL1_OPTIONS:
+                raise HTTPException(status_code=400, detail="Invalid search_group_level1 option")
+            if settings.search_group_level1 != req.search_group_level1:
+                search_prefs_changed = True
+            settings.search_group_level1 = req.search_group_level1
+        if req.search_group_level2 is not None:
+            if req.search_group_level2 not in SEARCH_GROUP_LEVEL2_OPTIONS:
+                raise HTTPException(status_code=400, detail="Invalid search_group_level2 option")
+            if settings.search_group_level2 != req.search_group_level2:
+                search_prefs_changed = True
+            settings.search_group_level2 = req.search_group_level2
+        if req.search_sort is not None:
+            if req.search_sort not in SEARCH_SORT_OPTIONS:
+                raise HTTPException(status_code=400, detail="Invalid search_sort option")
+            if settings.search_sort != req.search_sort:
+                search_prefs_changed = True
+            settings.search_sort = req.search_sort
+        if req.search_scope is not None:
+            if req.search_scope not in SEARCH_SCOPE_OPTIONS:
+                raise HTTPException(status_code=400, detail="Invalid search_scope option")
+            if settings.search_scope != req.search_scope:
+                search_prefs_changed = True
+            settings.search_scope = req.search_scope
+
         settings_store.save(settings)
+        if search_prefs_changed:
+            ampache.rotate_session()
 
         migration: dict[str, Any] | None = None
         new_dir = settings.resolved_collection_dir()
@@ -716,6 +762,11 @@ def create_app(
             "autoImportCollection": settings.auto_import_collection,
             "collectionDir": str(new_dir),
             "maxCollectionCacheMb": settings.max_collection_cache_mb,
+            "searchGroupLevel1": settings.search_group_level1,
+            "searchGroupLevel2": settings.search_group_level2,
+            "searchSort": settings.search_sort,
+            "searchScope": settings.search_scope,
+            "ampacheSessionRotated": search_prefs_changed,
             "migration": migration,
             "cacheStats": cache_stats,
         }
@@ -896,8 +947,21 @@ def create_app(
     @app.get("/api/search")
     async def api_search(q: str = Query(..., min_length=1)) -> dict[str, Any]:
         try:
-            items = await asyncio.to_thread(catalog.search_songs_direct, q.strip())
-            return {"ok": True, "items": items}
+            settings = settings_store.load()
+            spec = parse_search_query(
+                q,
+                default_level1=settings.search_group_level1,
+                default_level2=settings.search_group_level2,
+                default_sort=settings.search_sort,
+                default_scope=settings.search_scope,
+            )
+            search_q = spec.query or q.strip()
+            items = await asyncio.to_thread(catalog.search_songs_direct, search_q)
+            if spec.sort == "title_asc":
+                items = sorted(items, key=lambda t: str(t.get("itemName") or "").casefold())
+            elif spec.sort == "title_desc":
+                items = sorted(items, key=lambda t: str(t.get("itemName") or "").casefold(), reverse=True)
+            return {"ok": True, "items": items, "sort": spec.sort}
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 

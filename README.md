@@ -176,9 +176,16 @@ flatpak run org.kde.amarok # Flatpak install
    - **`★ YouTube Music — My Library`** → *Liked Music*, *Library Songs*, *Quick Picks & Home* (automatically falls back to locally cached tracks if offline or temporarily unavailable)
    - **`♫ YouTube Music — My Playlists`** → All your personal playlists
    - **`◎ YouTube Music — Saved Albums`** → Albums saved in your library
+   - **`✦ YouTube Music — Discover & Mixes`** → *★ Your Daily Discover*, *Discover Mix*, *New Release Mix*, *Replay Mix*, *Archive Mix*, and *Mixed for you* playlists
    - **`⬇ YouTube Music — Offline Cache`** → *All Offline Songs* & *Offline Liked Songs* (available 100% offline anytime)
 3. Or type any artist/song into the **Enter search terms here** filter box at the top of the pane to search YouTube Music live:
-   - Returns **real matching Artists** (expand any artist to browse their **★ Top Songs**, complete **Albums** with release years, and **Singles & EPs**) alongside **`★ Search: <query>`** (**★ Top Songs**, **★ Videos & Live**, matching Albums, and matching Playlists).
+   - Returns **real matching Artists** (expand any artist to browse their **★ Top Songs**, complete **Albums** with release years, and **Singles & EPs**) alongside **`★ Search: <query>`** (**★ Top Songs**, **★ Videos & Live**, matching Albums, and matching Playlists) by default.
+   - **Customizable Search Grouping & Sorting**: Open **http://127.0.0.1:18732** → **Search Grouping & Sorting (Amarok)** to choose your default **Level 1 Grouping** (`Classic Mixed`, `Artist`, `Album`, `Release Year`, `Result Type`, or `Flat`), **Level 2 Sub-Grouping** (`Album`, `Artist`, `Release Year`, `Result Type`, or `None`), **Sort Order** (`Relevance`, `Title A → Z`, `Title Z → A`), and **Result Scope** (`Songs`, `Songs + Videos`, `Albums`, `Videos & Live`, `Playlists`, `Artists Only`), or click a quick preset such as **Songs: Artist → Album**, **Only by Artist**, **Only by Album**, or **Only by Year**.
+   - **Per-query inline search modifiers**: Override grouping, sorting, or scope directly inside Amarok's search box (wrapped in quotes, or joined with `+` and `=`):
+     - `"modern crusaders group:artist/album sort:title"` (songs grouped Artist → Album, sorted A → Z)
+     - `"modern crusaders group:artist"` / `"modern crusaders group:year"` (group only by Artist or Release Year)
+     - `"modern crusaders group:album only:albums"` (matching albums with full tracklists)
+     - `modern+crusaders+group=type+sort=za` (unquoted syntax using `+` and `=`)
    - **Multi-word search tip:** Amarok 3.3.3's built-in `AmpacheServiceQueryMaker::addFilter()` has an upstream bug where unquoted spaces overwrite earlier words (so `gustavo cerati` only sends `cerati`). Wrap multi-word queries in quotes (**`"gustavo cerati"`**) or join terms with `+` / `_` (**`gustavo+cerati`** / **`gustavo_cerati`**) to send all search terms cleanly.
 4. Double-click or drag tracks to the right-hand playlist queue to play!
 
