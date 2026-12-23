@@ -33,6 +33,8 @@ ColumnLayout {
     property alias album: albumLabel.text
     property alias artist: artistLabel.text
 
+    signal searchRequested(string field, string value)
+
     spacing: Kirigami.Units.smallSpacing
 
     Label {
@@ -68,16 +70,20 @@ ColumnLayout {
 
         horizontalAlignment: Text.AlignLeft
         verticalAlignment: Text.AlignVCenter
-        color: Kirigami.Theme.textColor
+        color: artistLink.containsMouse ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor
         maximumLineCount: 1
         fontSizeMode: Text.Fit
         font.pointSize: root.parent.flow == GridLayout.TopToBottom ? 24 : 32
         font.italic: true
+        font.underline: artistLink.containsMouse
         minimumPointSize: 12
         elide: Text.ElideRight
 
-        CopyArea {
+        SearchLinkArea {
+            id: artistLink
+
             targetText: artistLabel.text
+            onActivated: root.searchRequested("artist", artistLabel.text)
         }
     }
     Label {
@@ -91,15 +97,19 @@ ColumnLayout {
 
         horizontalAlignment: Text.AlignLeft
         verticalAlignment: Text.AlignVCenter
-        color: Kirigami.Theme.textColor
+        color: albumLink.containsMouse ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor
         maximumLineCount: 1
         fontSizeMode: Text.Fit
         font.pointSize: root.parent.flow == GridLayout.TopToBottom ? 24 : 32
+        font.underline: albumLink.containsMouse
         minimumPointSize: 12
         elide: Text.ElideRight
 
-        CopyArea {
+        SearchLinkArea {
+            id: albumLink
+
             targetText: albumLabel.text
+            onActivated: root.searchRequested("album", albumLabel.text)
         }
     }
 }

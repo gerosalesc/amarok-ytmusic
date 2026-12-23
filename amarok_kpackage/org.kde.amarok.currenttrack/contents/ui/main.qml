@@ -66,6 +66,61 @@ AmarokQml.Applet {
         ytLastPlayed = "Never";
     }
 
+    function encodeSearchPath(path) {
+        var parts = String(path).split("/");
+        for (var i = 0; i < parts.length; i++) {
+            parts[i] = encodeURIComponent(parts[i]);
+        }
+        return parts.join("/");
+    }
+
+    function buildSearchUrl(path, filter) {
+        return "amarok://navigate/" + encodeSearchPath(path)
+            + "?filter=" + encodeURIComponent(filter);
+    }
+
+    function currentArtistQueryName() {
+        var artist = (ytActive && ytArtist !== "")
+            ? ytArtist
+            : (CurrentTrackEngine.artist || "");
+        return String(artist).trim().replace(/"/g, " ");
+    }
+
+    function searchCurrentTrack(field, text) {
+        var value = String(text || "").trim();
+        if (value === "") {
+            return;
+        }
+        var safeValue = value.replace(/"/g, " ");
+        var artist = currentArtistQueryName();
+        var filter = "";
+        var path = "";
+
+        if (ytActive) {
+            var query = safeValue;
+            if (field === "album" && artist !== "" && artist.toLowerCase() !== safeValue.toLowerCase()) {
+                query = safeValue + " " + artist;
+            }
+            // Quote multi-word queries so Amarok's AmpacheServiceQueryMaker forwards
+            // the whole phrase as one filter instead of keeping only the last word.
+            filter = "\"" + query + "\"";
+            path = "internet/Ampache (YouTube Music)";
+        } else {
+            filter = field + ":\"" + safeValue + "\"";
+            if (field === "album" && artist !== "") {
+                filter += " AND artist:\"" + artist + "\"";
+            }
+            path = "collections";
+        }
+
+        var url = buildSearchUrl(path, filter);
+        if (typeof Context !== "undefined" && Context && Context.runLink) {
+            Context.runLink(url);
+        } else {
+            Qt.openUrlExternally(url);
+        }
+    }
+
     function fetchYtNowPlaying() {
         var seq = ++_ytReqSeq;
         var xhr = new XMLHttpRequest();
@@ -290,6 +345,9 @@ AmarokQml.Applet {
                 ytTitle: applet.ytTitle
                 ytArtist: applet.ytArtist
                 ytAlbum: applet.ytAlbum
+                onSearchRequested: function(field, value) {
+                    applet.searchCurrentTrack(field, value);
+                }
 
                 width: ( artistRatingGrid.flow == GridLayout.TopToBottom ? parent.width : parent.width / 2 )
                 Layout.minimumWidth: 24
