@@ -33,7 +33,7 @@ source=(
     "${pkgname}.service"
 )
 sha256sums=(
-    'SKIP'
+    '6a43e11ed59be02f46965a6ed3ef12f7077590452c731776788e87a711dacd14'
     'ce552f26cb5e020dd637f17f3a181b5efa32c2cfec6623266fcbd6ed5c7efc04'
 )
 

@@ -23,7 +23,7 @@ pkgbase = amarok-ytmusic
 	optdepends = kwallet: KDE browser cookie extraction
 	source = amarok-ytmusic-0.4.0.tar.gz::https://github.com/gerosalesc/amarok-ytmusic/archive/refs/tags/v0.4.0.tar.gz
 	source = amarok-ytmusic.service
-	sha256sums = SKIP
+	sha256sums = 6a43e11ed59be02f46965a6ed3ef12f7077590452c731776788e87a711dacd14
 	sha256sums = ce552f26cb5e020dd637f17f3a181b5efa32c2cfec6623266fcbd6ed5c7efc04
 
 pkgname = amarok-ytmusic
